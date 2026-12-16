@@ -92,3 +92,13 @@ def test_load_image_rejects_corrupt_and_unsupported():
     _image(10, 10).save(buf, format="GIF")
     with pytest.raises(images.UnsupportedImage, match="unsupported"):
         images.load_image(buf.getvalue())
+
+
+def test_state_dict_mismatch_makes_model_unavailable_instead_of_crashing(monkeypatch, tmp_path):
+    def broken_load(self, dtype):
+        raise RuntimeError("Error(s) in loading state_dict for dino_classifier:\n\tMissing key(s) ...")
+
+    monkeypatch.setattr(probe.ProbeDetector, "_load", broken_load)
+    detector = probe.ProbeDetector(models_dir=tmp_path)
+    assert not detector.available
+    assert detector.unavailable_reason == "model failed to load: Error(s) in loading state_dict for dino_classifier:"

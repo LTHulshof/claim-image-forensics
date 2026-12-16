@@ -82,6 +82,8 @@ class ProbeDetector:
             self._load(dtype)
         except (checkpoints.IntegrityError, upstream.UpstreamMissing, OSError) as exc:
             self.unavailable_reason = str(exc)
+        except RuntimeError as exc:  # e.g. checkpoint keys do not match the installed library version
+            self.unavailable_reason = f"model failed to load: {str(exc).splitlines()[0]}"
 
     @property
     def available(self) -> bool:

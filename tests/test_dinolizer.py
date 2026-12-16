@@ -120,3 +120,12 @@ def test_window_batch_size_does_not_change_result(window_batch_size):
 def test_unavailable_when_weights_missing_regardless_of_gates(permissions, tmp_path):
     detector = dl.DinolizerDetector(models_dir=tmp_path)  # gates closed: loading is not gated
     assert not detector.available and "not downloaded" in detector.unavailable_reason
+
+
+def test_load_failure_makes_model_unavailable_instead_of_crashing(monkeypatch, tmp_path):
+    def broken_load(self, dtype):
+        raise RuntimeError("Error(s) in loading state_dict\n\tdetails")
+
+    monkeypatch.setattr(dl.DinolizerDetector, "_load", broken_load)
+    detector = dl.DinolizerDetector(models_dir=tmp_path)
+    assert not detector.available and detector.unavailable_reason.startswith("model failed to load")
