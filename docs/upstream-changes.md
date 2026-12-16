@@ -1,0 +1,73 @@
+# Upstream changes and compatibility notes
+
+This PoC does not copy or modify upstream code. `scripts/setup_models.py` clones both repositories into the gitignored `third_party/`, pinned to a fixed commit. The adapters import the upstream model classes from there unchanged. They re-implement only the per-image inference path of the upstream scripts, which mix CLI, dataset loops and CUDA calls. Parity tests (`pytest -m weights`) compare the adapters with the unmodified upstream code.
+
+| Upstream | Commit | Used unchanged | Re-implemented in our code |
+|----------|--------|----------------|----------------------------|
+| [Amamiya-C/PROBE-AIGI-Detection](https://github.com/Amamiya-C/PROBE-AIGI-Detection) | `b415fae` | `inference/model/dino_classifier.py` | per-image path of `inference/evaluate_dino.py` → `forensics/probe.py` |
+| [anonyme610/dinolizer](https://github.com/anonyme610/dinolizer) | `3241ce5` | `networks/LORA.py`, `networks/wrapper5crops.py` (incl. `get_config`), `utils/normalization.py` | per-image path of `test.py` → `forensics/dinolizer.py` |
+
+## Licensing status
+
+Neither repository has a licence file, and neither do the PROBE weights on ModelScope. The DinoLizer files `networks/__init__.py` and `utils/normalization.py` carry a GRIP-UNINA (University Federico II of Naples) notice that refers to [LICENSE_OPEN.txt](https://www.grip.unina.it/download/LICENSE_OPEN.txt). That licence allows use for informational and nonprofit purposes only.
+
+Weights are therefore downloaded and models executed only when the licence gate in `permissions.toml` is confirmed (see README). Running the models on customer photographs needs a separate customer-data gate.
+
+## PROBE-DINOv2 (`forensics/probe.py`)
+
+Method preserved, at `evaluate_dino.py` defaults:
+- all augmentation probabilities 0;
+- images smaller than 336 tiled with `pad_mode='repeat'`;
+- ImageNet normalisation;
+- non-overlapping 336×336 patches via `unfold`, with the remainder dropped;
+- mean patch logit, then sigmoid;
+- label "AI-generated" when the score is > 0.5.
+
+| Change | Reason |
+|--------|--------|
+| Device `cuda` → MPS/CPU (`forensics/runtime.py`) | Apple Silicon. |
+| Patches go through the model in chunks of `probe_patch_batch_size` (default 8), not per DataLoader batch of images | Memory control on large photos; the averaging is unchanged (unit-tested for several batch sizes). |
+| `pad_image(mode='repeat')` re-implemented instead of imported | `inference/util.py` imports `matplotlib` at module level (not a dependency here) and `scipy.ndimage.filters` (deprecated, removed in SciPy 2.0). The parity test runs the upstream functions with a stub `matplotlib` module. |
+| Backbone loaded from `models/dinov2-with-registers-large` (HF revision `e4c89a4`) | Offline; upstream passes a hub ID. |
+| `transformers` 5.27.1 instead of 4.56.0 | Current release on Python 3.11. `dino_classifier` imports and builds unchanged. Output equality is covered by the parity test. |
+| `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. Upstream relied on the torch default. |
+| FP32 by default; FP16 only after `--validate-fp16` passes | Upstream ran FP32 too. |
+| EXIF orientation applied when decoding | Smartphone photos; this is the only preprocessing added beyond upstream. |
+| Not used: `EvaluateDataset` sampling (`fake_equal_real`), labels taken from paths, dataset metrics | Dataset evaluation is done in `evaluation/`. |
+
+## DinoLizer (`forensics/dinolizer.py`)
+
+Method preserved:
+- the resize rule for images smaller than 504 (area ≈1016², minimum side 504, bicubic);
+- 504×504 windows with stride 128, selected by the same loop logic (unit-tested against a literal port);
+- normalisation from the weights' `config.yaml` via upstream `get_list_norm`;
+- `cls_head` on the patch tokens, skipping CLS and the 4 registers;
+- 36×36 → 504 bicubic upsampling, then averaging of overlapping windows;
+- softmax over the 3 classes, keeping the class-2 probability;
+- binary mask at > 0.5.
+
+| Change | Reason |
+|--------|--------|
+| Device `cuda:0` → MPS/CPU; `model.half()` → FP32 by default | Apple Silicon. FP16 is enabled only after validation on ≥ 8 images. |
+| `timm.create_model(..., pretrained=True)` → `pretrained=False` | Upstream downloads timm weights at runtime. The checkpoint is then loaded with the strict per-module `load_state_dict` of `Wrapper5crops`, which overwrites every parameter, so the result is identical without network access. |
+| Windows go through the model in chunks of `dinolizer_window_batch_size` (default 4) instead of 50 | Memory control; the result is unchanged (unit-tested). |
+| The continuous class-2 probability is kept as the heatmap, and resized back to the original resolution | Upstream writes only the binary mask, at processing resolution. The parity test compares binary masks at processing resolution (`predict_processed`). |
+| Mask and scores computed on the heatmap at the original resolution | So the overlay and the area % match the uploaded photo. |
+| Checkpoint loaded with `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. If the Lightning checkpoint needs extra types, they are listed in `CHECKPOINT_ALLOWED_GLOBALS` and recorded here. **Allowlist: none so far** (checkpoint not yet downloaded). |
+
+## Compatibility issues found
+
+- **`einops` dependency:** `networks/LORA.py` imports `einops` (upstream `environment.yml` pins 0.8.1), which is not yet in our approved set. Until it is approved, the DinoLizer model cannot be imported, and the detector reports itself unavailable.
+- **Deprecated transform:** `utils/normalization.py` uses `torchvision.transforms.v2.ToTensor`, which is deprecated but still present in torchvision 0.29.2. A unit test checks our default transform against it.
+- **Python and CUDA versions:** upstream DinoLizer targets Python 3.9 and CUDA 11.8 (conda). Its model code imports fine on Python 3.11 with timm 1.0.32 (`vit_base_patch14_reg4_dinov2` and `PatchEmbed` are present).
+- **PROBE dependencies:** PROBE's `inference/util.py` imports `matplotlib` and deprecated `scipy.ndimage.filters` (see above). `torch.cuda.amp.autocast` is imported but not used in inference.
+
+## Parity test shims (tests only)
+
+These are in `tests/test_parity_*.py`. They never touch the upstream files.
+
+- **PROBE:** the upstream `EvaluateDataset`, `collate_fn` and `evaluate` are imported and called directly, with a stub `matplotlib` module. `fake_equal_real=False` and `num_workers=0` are set for determinism.
+- **DinoLizer:** `test.py` runs unchanged as `__main__` in a temporary copy, with three shims:
+  - timm `pretrained=False`;
+  - `Module.half()` is a no-op, because FP16 convolutions are unsupported on CPU and upstream ran FP16 on CUDA;
+  - `torch.load(weights_only=True)`.

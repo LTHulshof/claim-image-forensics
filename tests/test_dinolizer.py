@@ -6,6 +6,7 @@ import torchvision.transforms.v2 as T
 from PIL import Image
 
 from forensics import dinolizer as dl
+from stubs import BrightRegionModel
 
 
 def upstream_window_coords(W, H, window=504, stride=128):
@@ -87,23 +88,6 @@ def test_probability_map_averages_then_softmaxes():
     assert prob[0, 1] == pytest.approx(1 / 3)
 
 
-class LeftHalfModel(nn.Module):
-    """Stub with DinoLizer's interface: patch tokens say 'manipulated' where the crop is bright."""
-
-    def __init__(self):
-        super().__init__()
-        self.cls_head = nn.Identity()
-        self.dummy = nn.Parameter(torch.zeros(1))
-
-    def forward(self, x):
-        b = x.shape[0]
-        bright = (x.mean(dim=1) > 0).float()                                 # B, 504, 504
-        grid = nn.functional.adaptive_avg_pool2d(bright.unsqueeze(1), dl.GRID).view(b, -1)
-        logits = torch.stack([torch.zeros_like(grid), torch.zeros_like(grid), 10 * grid - 5], dim=-1)
-        prefix = torch.zeros(b, dl.N_PREFIX_TOKENS, 3)
-        return None, torch.cat([prefix, logits], dim=1) + self.dummy
-
-
 def _half_bright(w, h):
     arr = np.zeros((h, w, 3), dtype=np.uint8)
     arr[:, : w // 2] = 255
@@ -111,7 +95,7 @@ def _half_bright(w, h):
 
 
 def test_heatmap_localises_and_mask_thresholds():
-    result = dl.DinolizerDetector(model=LeftHalfModel()).predict(_half_bright(1000, 750))
+    result = dl.DinolizerDetector(model=BrightRegionModel()).predict(_half_bright(1000, 750))
     assert result.heatmap.shape == (750, 1000) and result.mask.shape == (750, 1000)
     assert result.heatmap[:, :400].mean() > 0.9 and result.heatmap[:, 600:].mean() < 0.1
     assert set(np.unique(result.mask)) <= {0, 1}
@@ -120,7 +104,7 @@ def test_heatmap_localises_and_mask_thresholds():
 
 
 def test_small_image_heatmap_returned_at_original_resolution():
-    result = dl.DinolizerDetector(model=LeftHalfModel()).predict(_half_bright(300, 200))
+    result = dl.DinolizerDetector(model=BrightRegionModel()).predict(_half_bright(300, 200))
     assert result.heatmap.shape == (200, 300)
     assert result.heatmap[:, :120].mean() > 0.9
 
@@ -128,8 +112,8 @@ def test_small_image_heatmap_returned_at_original_resolution():
 @pytest.mark.parametrize("window_batch_size", [1, 3, 50])
 def test_window_batch_size_does_not_change_result(window_batch_size):
     img = _half_bright(900, 700)
-    ref = dl.DinolizerDetector(model=LeftHalfModel(), window_batch_size=4).predict(img)
-    res = dl.DinolizerDetector(model=LeftHalfModel(), window_batch_size=window_batch_size).predict(img)
+    ref = dl.DinolizerDetector(model=BrightRegionModel(), window_batch_size=4).predict(img)
+    res = dl.DinolizerDetector(model=BrightRegionModel(), window_batch_size=window_batch_size).predict(img)
     assert np.allclose(ref.heatmap, res.heatmap, atol=1e-6)
 
 

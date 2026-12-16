@@ -113,6 +113,7 @@ class DinolizerDetector:
         self.transform = transform or default_transform
         self.unavailable_reason: str | None = None
         self.dtype = runtime.DtypeDecision("fp32", "default")
+        self.checksums: dict[str, str] = {}
         self.model = None
         if model is not None:  # pre-built module (tests)
             self.model = model.to(device).eval()
@@ -159,7 +160,8 @@ class DinolizerDetector:
         self.transform = Compose(get_list_norm(norm_type))
         manifest = checkpoints.load_manifest(self.models_dir)
         rel = ckpt_path.resolve().relative_to(self.models_dir.resolve()).as_posix()
-        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, {rel: manifest[rel]["sha256"]}, self.models_dir)
+        self.checksums = {rel: manifest[rel]["sha256"]}
+        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir)
         self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
 
     @torch.no_grad()

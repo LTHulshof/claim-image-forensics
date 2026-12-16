@@ -7,17 +7,7 @@ import torch
 from PIL import Image
 
 from forensics import images, probe
-
-
-class MeanPixelModel(torch.nn.Module):
-    """Stub: one logit per patch = mean of its pixels (lets tests check aggregation)."""
-
-    def __init__(self):
-        super().__init__()
-        self.scale = torch.nn.Parameter(torch.ones(1))
-
-    def forward(self, x):
-        return (x.mean(dim=(1, 2, 3)) * self.scale).unsqueeze(-1)
+from stubs import MeanPixelModel
 
 
 def _image(w, h, seed=0):

@@ -36,3 +36,10 @@ class DinolizerResult:
 
 
 THRESHOLD = 0.5
+
+
+def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """IoU of two binary masks; 1.0 when both are empty (as upstream metric_localization)."""
+    a, b = a.astype(bool), b.astype(bool)
+    union = np.logical_or(a, b).sum()
+    return float(np.logical_and(a, b).sum() / union) if union else 1.0

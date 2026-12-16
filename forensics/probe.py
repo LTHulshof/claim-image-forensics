@@ -73,6 +73,7 @@ class ProbeDetector:
         self.models_dir = models_dir
         self.unavailable_reason: str | None = None
         self.dtype = runtime.DtypeDecision("fp32", "default")
+        self.checksums: dict[str, str] = {}
         self.model = model
         if model is not None:  # pre-built module (tests)
             self.model = model.to(device).eval()
@@ -101,8 +102,8 @@ class ProbeDetector:
         model = dino_classifier(model_name=str(backbone_dir), classifier_type="linear", feature_pooling="cls")
         state = checkpoints.safe_torch_load(self.models_dir / CHECKPOINT, self.models_dir)
         model.load_state_dict(state["model_state_dict"], strict=True)
-        checksums = {rel: manifest[rel]["sha256"] for rel in (CHECKPOINT, f"{BACKBONE_DIR}/model.safetensors")}
-        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, checksums, self.models_dir)
+        self.checksums = {rel: manifest[rel]["sha256"] for rel in (CHECKPOINT, f"{BACKBONE_DIR}/model.safetensors")}
+        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir)
         self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
 
     @torch.no_grad()
