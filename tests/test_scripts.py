@@ -8,7 +8,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 STUB_PYTHON = """#!/usr/bin/env bash
 echo "$@" >> "$(dirname "$0")/calls.log"
-env | grep -E '^(HF_HUB_OFFLINE|TRANSFORMERS_OFFLINE|HF_HUB_DISABLE_TELEMETRY|PYTORCH_ENABLE_MPS_FALLBACK)=' >> "$(dirname "$0")/env.log"
+env | grep -E '^(HF_HUB_OFFLINE|TRANSFORMERS_OFFLINE|HF_HUB_DISABLE_TELEMETRY|PYTORCH_ENABLE_MPS_FALLBACK|NO_ALBUMENTATIONS_UPDATE)=' >> "$(dirname "$0")/env.log"
 exit 0
 """
 
@@ -42,7 +42,8 @@ def test_run_sh_starts_streamlit_offline_without_pip(tmp_path):
     assert "pip" not in calls
     assert "-m streamlit run app.py --server.address 127.0.0.1" in calls
     env = (bin_dir / "env.log").read_text()
-    for var in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "PYTORCH_ENABLE_MPS_FALLBACK=1"):
+    for var in ("HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "PYTORCH_ENABLE_MPS_FALLBACK=1",
+                "NO_ALBUMENTATIONS_UPDATE=1"):
         assert var in env
 
 

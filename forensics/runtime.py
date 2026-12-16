@@ -21,6 +21,7 @@ OFFLINE_ENV = {
     "HF_HUB_DISABLE_TELEMETRY": "1",
     "HF_DATASETS_OFFLINE": "1",
     "PYTORCH_ENABLE_MPS_FALLBACK": "1",
+    "NO_ALBUMENTATIONS_UPDATE": "1",  # albumentations checks PyPI for updates on import otherwise
 }
 
 FP16_VALIDATION_FILE = "fp16_validation.json"

@@ -30,8 +30,8 @@ N_PREFIX_TOKENS = 5  # CLS + 4 registers
 N_CLASSES = 3
 MANIPULATED_CLASS = 2
 TARGET_AREA = 1016 * 1016
-WEIGHTS_DIR = "dinolizer/extracted"
-MODEL_NAME = "BFREE_dino2reg4"
+CHECKPOINT = "dinolizer/dinolizer.ckpt"
+MODEL_NAME = "BFREE_dino2reg4"  # upstream weights/<MODEL_NAME>/config.yaml (norm_type)
 TIMM_ARCH = "vit_base_patch14_reg4_dinov2.lvd142m"
 # Extra pickled types allowed when loading the Lightning checkpoint with
 # weights_only=True. Kept empty until the real checkpoint shows what it needs;
@@ -128,15 +128,11 @@ class DinolizerDetector:
     def available(self) -> bool:
         return self.model is not None
 
-    def _config_dir(self) -> Path:
-        matches = sorted((self.models_dir / WEIGHTS_DIR).glob(f"**/{MODEL_NAME}/config.yaml"))
-        if not matches:
-            raise checkpoints.IntegrityError("DinoLizer weights not downloaded; run scripts/setup_models.py")
-        return matches[0].parent.parent
-
     def _load(self, requested_dtype: str) -> None:
-        weights_root = self._config_dir()
-        upstream.ensure_on_path(upstream.DINOLIZER)
+        ckpt_path = self.models_dir / CHECKPOINT
+        if not ckpt_path.exists():
+            raise checkpoints.IntegrityError("DinoLizer weights not downloaded; run scripts/setup_models.py")
+        root = upstream.ensure_on_path(upstream.DINOLIZER)
         runtime.go_offline()
         import timm
         from networks.LORA import LoRA_ViT_timm            # upstream, unmodified
@@ -144,8 +140,8 @@ class DinolizerDetector:
         from utils.normalization import get_list_norm
         from torchvision.transforms import Compose
 
-        _, ckpt_path, _, norm_type = get_config(MODEL_NAME, weights_dir=str(weights_root))
-        ckpt_path = Path(ckpt_path)
+        # Only norm_type is used; upstream test.py also takes the checkpoint from --weights.
+        _, _, _, norm_type = get_config(MODEL_NAME, weights_dir=str(root / "weights"))
         # pretrained=False: upstream downloads timm weights here, but the strict
         # state-dict load below overwrites every parameter (docs/upstream-changes.md).
         model = timm.create_model(TIMM_ARCH, num_classes=1, pretrained=False)
@@ -158,8 +154,7 @@ class DinolizerDetector:
         model.load_state_dict(state)
         self.transform = Compose(get_list_norm(norm_type))
         manifest = checkpoints.load_manifest(self.models_dir)
-        rel = ckpt_path.resolve().relative_to(self.models_dir.resolve()).as_posix()
-        self.checksums = {rel: manifest[rel]["sha256"]}
+        self.checksums = {CHECKPOINT: manifest[CHECKPOINT]["sha256"]}
         self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir)
         self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
 

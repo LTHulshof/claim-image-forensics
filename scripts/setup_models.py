@@ -11,9 +11,9 @@ on every later load.
 from __future__ import annotations
 
 import argparse
-import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -62,9 +62,11 @@ WEIGHTS = (
                f"{BACKBONE_URL}/preprocessor_config.json", 436, None, "Hugging Face (pinned revision)"),
 )
 
-DINOLIZER_ZIP = WeightFile("dinolizer/weights.zip",
-                           "https://nextcloud.univ-lille.fr/index.php/s/HS6CLT73DZpZEyq/download",
-                           None, None, "Université de Lille Nextcloud (no published hash)")
+# The share serves a single torch checkpoint (torch zip serialisation), not an archive.
+DINOLIZER_CKPT = WeightFile("dinolizer/dinolizer.ckpt",
+                            "https://nextcloud.univ-lille.fr/index.php/s/HS6CLT73DZpZEyq/download",
+                            None, None, "Université de Lille Nextcloud (no published hash)")
+DOWNLOAD_ATTEMPTS = 4
 
 
 # --- upstream code -----------------------------------------------------------
@@ -84,8 +86,19 @@ def clone_upstream(upstream: Upstream, third_party: Path = THIRD_PARTY_DIR) -> P
 
 # --- downloads -----------------------------------------------------------------
 
-def download(url: str, target: Path, expected_size: int | None = None, chunk: int = 1 << 20) -> None:
-    """HTTPS download with resume via a .part file and HTTP Range."""
+def download(url: str, target: Path, expected_size: int | None = None, chunk: int = 1 << 20,
+             attempts: int = 1) -> None:
+    """HTTPS download with resume via a .part file and HTTP Range; retries resume after timeouts."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return _download_once(url, target, expected_size, chunk)
+        except (TimeoutError, ConnectionError, urllib.error.URLError) as exc:
+            if attempt == attempts or isinstance(exc, urllib.error.HTTPError):
+                raise
+            print(f"\n  {target.name}: {exc}; resuming (attempt {attempt + 1}/{attempts})")
+
+
+def _download_once(url: str, target: Path, expected_size: int | None, chunk: int) -> None:
     if not url.startswith("https://"):
         raise ValueError(f"refusing non-HTTPS URL: {url}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +110,7 @@ def download(url: str, target: Path, expected_size: int | None = None, chunk: in
     request = urllib.request.Request(url, headers={"User-Agent": "claim-image-forensics-setup"})
     if offset:
         request.add_header("Range", f"bytes={offset}-")
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(request, timeout=120) as response:
         if offset and response.status != 206:
             offset = 0  # server ignored Range: start over
         with part.open("ab" if offset else "wb") as fh:
@@ -120,7 +133,7 @@ def fetch_weight(weight: WeightFile, models_dir: Path, manifest: dict[str, dict]
         print(f"  ok (cached): {weight.rel}")
         return
     print(f"  downloading {weight.rel} from {weight.source}")
-    download(weight.url, target, weight.size)
+    download(weight.url, target, weight.size, attempts=DOWNLOAD_ATTEMPTS)
     actual_sha = sha256_file(target)
     actual_size = target.stat().st_size
     if weight.size is not None and actual_size != weight.size:
@@ -136,39 +149,14 @@ def fetch_weight(weight: WeightFile, models_dir: Path, manifest: dict[str, dict]
     }
 
 
-def safe_extract(archive: Path, destination: Path) -> list[Path]:
-    """Extract a zip, refusing absolute paths, '..' components and symlinks."""
-    destination = destination.resolve()
-    extracted = []
-    with zipfile.ZipFile(archive) as zf:
-        for info in zf.infolist():
-            name = Path(info.filename)
-            if name.is_absolute() or ".." in name.parts:
-                raise IntegrityError(f"unsafe path in archive: {info.filename}")
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise IntegrityError(f"symlink in archive: {info.filename}")
-            target = (destination / name).resolve()
-            if destination not in target.parents and target != destination:
-                raise IntegrityError(f"unsafe path in archive: {info.filename}")
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            target = destination / info.filename
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
-            extracted.append(target)
-    return extracted
-
-
-def fetch_dinolizer(models_dir: Path, manifest: dict[str, dict]) -> None:
-    fetch_weight(DINOLIZER_ZIP, models_dir, manifest)
-    extract_dir = models_dir / "dinolizer" / "extracted"
-    if not extract_dir.exists():
-        for path in safe_extract(models_dir / DINOLIZER_ZIP.rel, extract_dir):
-            rel = path.relative_to(models_dir).as_posix()
-            manifest[rel] = {"size": path.stat().st_size, "sha256": sha256_file(path),
-                             "sha256_source": "recorded at extraction", "source": DINOLIZER_ZIP.rel}
+def check_torch_checkpoint(path: Path) -> None:
+    """The file must be a torch zip checkpoint (contains */data.pkl); nothing is unpickled here."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if not any(name.endswith("/data.pkl") for name in zf.namelist()):
+                raise IntegrityError(f"{path.name} is a zip but not a torch checkpoint")
+    except zipfile.BadZipFile as exc:
+        raise IntegrityError(f"{path.name} is not a torch checkpoint: {exc}") from exc
 
 
 def download_weights(models_dir: Path = MODELS_DIR) -> list[str]:
@@ -182,8 +170,9 @@ def download_weights(models_dir: Path = MODELS_DIR) -> list[str]:
             problems.append(f"{weight.rel}: {exc}")
         save_manifest(manifest, models_dir)
     try:
-        fetch_dinolizer(models_dir, manifest)
-    except (OSError, IntegrityError, zipfile.BadZipFile) as exc:
+        fetch_weight(DINOLIZER_CKPT, models_dir, manifest)
+        check_torch_checkpoint(models_dir / DINOLIZER_CKPT.rel)
+    except (OSError, IntegrityError) as exc:
         problems.append(f"DinoLizer weights: {exc}")
     save_manifest(manifest, models_dir)
     return problems

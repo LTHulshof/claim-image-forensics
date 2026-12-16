@@ -1,5 +1,4 @@
 """Weight-gated: DinoLizer adapter vs unmodified upstream test.py (binary masks), and MPS vs CPU."""
-import os
 import shutil
 import subprocess
 import sys
@@ -7,24 +6,25 @@ import sys
 import numpy as np
 import pytest
 import torch
-import yaml
 from PIL import Image
 
-from forensics import images, upstream
+from forensics import MODELS_DIR, images, upstream
 from forensics import dinolizer as dl
 
 pytestmark = pytest.mark.weights
 
 # Runs upstream test.py unmodified as __main__, with three documented shims:
 # timm pretrained weights off (no runtime download; the strict checkpoint load
-# overwrites them), Module.half() as a no-op on CPU (fp16 conv is unsupported
-# there; upstream ran fp16 on CUDA), and torch.load with weights_only=True.
+# overwrites them), Module.half() and Tensor.half() as no-ops on CPU (fp16 conv
+# is unsupported there; upstream ran fp16 on CUDA), and torch.load with
+# weights_only=True.
 SHIM = r"""
 import runpy, sys, functools
 import timm, torch
 _create = timm.create_model
 timm.create_model = lambda *a, **k: _create(*a, **{**k, "pretrained": False})
 torch.nn.Module.half = lambda self: self
+torch.Tensor.half = lambda self: self
 _load = torch.load
 torch.load = functools.partial(_load, weights_only=True)
 sys.argv = ["test.py", "--folder", sys.argv[1], "--weights", sys.argv[2]]
@@ -51,16 +51,12 @@ def _ours(device, path):
 def test_binary_mask_matches_upstream_on_cpu(weights_ready, no_network, examples, tmp_path):
     src = upstream.checkout_dir(upstream.DINOLIZER)
     work = tmp_path / "run"
-    shutil.copytree(src, work, ignore=shutil.ignore_patterns(".git", "weights", "localization_result"))
-    detector = dl.DinolizerDetector(device="cpu")
-    assert detector.available, detector.unavailable_reason
-    weights_root = detector._config_dir()
-    os.symlink(weights_root, work / "weights")
-    config = yaml.safe_load((weights_root / dl.MODEL_NAME / "config.yaml").read_text())
-    ckpt_path = weights_root / dl.MODEL_NAME / config["weights_file"]
+    shutil.copytree(src, work, ignore=shutil.ignore_patterns(".git", "localization_result"))
+    ckpt_path = MODELS_DIR / dl.CHECKPOINT
     out = subprocess.run([sys.executable, "-c", SHIM, str(work / "image_examples"), str(ckpt_path)],
                          cwd=work, capture_output=True, text=True,
-                         env={"HF_HUB_OFFLINE": "1", "PATH": "/usr/bin:/bin", "PYTHONPATH": str(work)})
+                         env={"HF_HUB_OFFLINE": "1", "NO_ALBUMENTATIONS_UPDATE": "1", "PATH": "/usr/bin:/bin",
+                              "PYTHONPATH": str(work)})
     assert out.returncode == 0, out.stderr[-2000:]
     for path in examples:
         theirs = np.array(Image.open(work / "localization_result" / path.name).convert("L")) > 127

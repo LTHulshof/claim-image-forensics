@@ -77,27 +77,49 @@ def test_download_weights_needs_no_gate_and_reports_problems(tmp_path, permissio
                                    hashlib.sha256(PAYLOAD).hexdigest(), "test")
     bad = setup_models.WeightFile("b/w.bin", "https://example.org/w", len(PAYLOAD), "0" * 64, "test")
     monkeypatch.setattr(setup_models, "WEIGHTS", (good, bad))
-    monkeypatch.setattr(setup_models, "fetch_dinolizer", lambda models_dir, manifest: None)
+    monkeypatch.setattr(setup_models, "DINOLIZER_CKPT", good)
+    monkeypatch.setattr(setup_models, "check_torch_checkpoint", lambda path: None)
     problems = setup_models.download_weights(tmp_path)
     assert (tmp_path / "a/w.bin").exists()
     assert len(problems) == 1 and problems[0].startswith("b/w.bin")
     assert "a/w.bin" in setup_models.load_manifest(tmp_path)
 
 
-def _zip(tmp_path, name, data=b"x"):
-    path = tmp_path / "a.zip"
-    with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr(name, data)
-    return path
+def test_torch_checkpoint_check(tmp_path):
+    import torch
+
+    good = tmp_path / "good.ckpt"
+    torch.save({"state_dict": {"w": torch.ones(1)}}, good)
+    setup_models.check_torch_checkpoint(good)
+    plain = tmp_path / "plain.zip"
+    with zipfile.ZipFile(plain, "w") as zf:
+        zf.writestr("readme.txt", "x")
+    with pytest.raises(IntegrityError, match="not a torch checkpoint"):
+        setup_models.check_torch_checkpoint(plain)
+    junk = tmp_path / "junk.ckpt"
+    junk.write_bytes(b"<html>login</html>")
+    with pytest.raises(IntegrityError, match="not a torch checkpoint"):
+        setup_models.check_torch_checkpoint(junk)
 
 
-def test_safe_extract_extracts_normal_files(tmp_path):
-    out = setup_models.safe_extract(_zip(tmp_path, "weights/model.pth"), tmp_path / "out")
-    assert [p.name for p in out] == ["model.pth"]
+def test_download_resumes_after_timeout(tmp_path, monkeypatch):
+    calls = []
 
+    def urlopen(request, timeout):
+        calls.append(request.get_header("Range"))
+        if len(calls) == 1:
+            class Partial(FakeResponse):
+                def read(self, n=-1):
+                    data = super().read(1000)
+                    if not data or self.tell() > 2000:
+                        raise TimeoutError("The read operation timed out")
+                    return data
+            return Partial(PAYLOAD, 200)
+        start = int(calls[-1].split("=")[1].rstrip("-"))
+        return FakeResponse(PAYLOAD[start:], 206)
 
-@pytest.mark.parametrize("name", ["../evil.txt", "/abs/evil.txt", "a/../../evil.txt"])
-def test_safe_extract_refuses_path_traversal(tmp_path, name):
-    with pytest.raises(IntegrityError, match="unsafe"):
-        setup_models.safe_extract(_zip(tmp_path, name), tmp_path / "out")
-    assert not (tmp_path / "evil.txt").exists()
+    monkeypatch.setattr(setup_models.urllib.request, "urlopen", urlopen)
+    target = tmp_path / "w.bin"
+    setup_models.download("https://example.org/w", target, len(PAYLOAD), attempts=3)
+    assert target.read_bytes() == PAYLOAD
+    assert calls[0] is None and calls[1].startswith("bytes=")

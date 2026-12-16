@@ -62,6 +62,9 @@ Method preserved:
 - **Python and CUDA versions:** upstream DinoLizer targets Python 3.9 and CUDA 11.8 (conda). Its model code imports fine on Python 3.11 with timm 1.0.32 (`vit_base_patch14_reg4_dinov2` and `PatchEmbed` are present).
 - **PROBE dependencies:** PROBE's `inference/util.py` imports `matplotlib` and deprecated `scipy.ndimage.filters` (see above). `torch.cuda.amp.autocast` is imported but not used in inference.
 
+- **Update check on import:** `albumentations` (imported by DinoLizer's `networks/layers.py` and `wrapper5crops.py`) checks PyPI for a newer version when it is imported. The test socket guard caught this. `NO_ALBUMENTATIONS_UPDATE=1` is set in `runtime.go_offline()` and `run.sh`.
+- **transformers 5 parameter names:** the PROBE checkpoint was saved with transformers 4.x names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed (`q_proj`, `o_proj`). A strict load fails under transformers 5. See README / pending decision.
+
 ## Parity test shims (tests only)
 
 These are in `tests/test_parity_*.py`. They never touch the upstream files.
@@ -69,5 +72,5 @@ These are in `tests/test_parity_*.py`. They never touch the upstream files.
 - **PROBE:** the upstream `EvaluateDataset`, `collate_fn` and `evaluate` are imported and called directly, with a stub `matplotlib` module. `fake_equal_real=False` and `num_workers=0` are set for determinism.
 - **DinoLizer:** `test.py` runs unchanged as `__main__` in a temporary copy, with three shims:
   - timm `pretrained=False`;
-  - `Module.half()` is a no-op, because FP16 convolutions are unsupported on CPU and upstream ran FP16 on CUDA;
+  - `Module.half()` and `Tensor.half()` are no-ops, because FP16 convolutions are unsupported on CPU and upstream ran FP16 on CUDA;
   - `torch.load(weights_only=True)`.
