@@ -1,0 +1,130 @@
+"""PROBE-DINOv2 adapter: image-level AI-generated score.
+
+Reproduces the per-image path of upstream inference/evaluate_dino.py at its
+default settings (all augmentation probabilities 0, pad_mode 'repeat',
+ImageNet normalisation, non-overlapping crop_size patches via unfold, mean
+patch logit, sigmoid). Only device, dtype and patch batching differ; see
+docs/upstream-changes.md.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+import torchvision.transforms as T
+from PIL import Image
+
+from forensics import MODELS_DIR, checkpoints, gates, runtime, upstream
+from forensics.results import THRESHOLD, ProbeResult, RunInfo
+
+CROP_SIZE = 336
+CHECKPOINT = "probe/DINOv2_best_model_step_34999.pth"
+BACKBONE_DIR = "dinov2-with-registers-large"
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+_TRANSFORM = T.Compose([T.ToTensor(), T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)])
+
+
+def pad_image_repeat(img: Image.Image, size: int = CROP_SIZE) -> Image.Image:
+    """Upstream util.pad_image(mode='repeat'): tile small images up to size."""
+    width, height = img.size
+    if width >= size and height >= size:
+        return img
+    reps_w = max(1, (size + width - 1) // width)
+    reps_h = max(1, (size + height - 1) // height)
+    new_img = Image.new("RGB", (width * reps_w, height * reps_h))
+    for i in range(reps_h):
+        for j in range(reps_w):
+            new_img.paste(img, (j * width, i * height))
+    return new_img
+
+
+def preprocess(image: Image.Image, crop_size: int = CROP_SIZE) -> torch.Tensor:
+    """Image -> [num_patches, 3, crop, crop], as upstream data_augment('fix') + generate_sliding_patches."""
+    img = Image.fromarray(np.array(image.convert("RGB")))
+    img = pad_image_repeat(img, crop_size)
+    tensor = _TRANSFORM(img)
+    c, h, w = tensor.shape
+    if h < crop_size or w < crop_size:
+        return torch.zeros(0, 3, crop_size, crop_size)
+    patches = tensor.unfold(1, crop_size, crop_size).unfold(2, crop_size, crop_size)
+    return patches.permute(1, 2, 0, 3, 4).contiguous().view(-1, c, crop_size, crop_size)
+
+
+def aggregate(logits: torch.Tensor) -> tuple[float, float]:
+    """Mean patch logit -> (logit, sigmoid score). No patches -> logit 0, as upstream."""
+    if logits.numel() == 0:
+        return 0.0, 0.5
+    mean = float(logits.float().mean())
+    return mean, 1.0 / (1.0 + math.exp(-mean))
+
+
+class ProbeDetector:
+    key = "probe"
+    name = "PROBE-DINOv2"
+
+    def __init__(self, device: str = "cpu", dtype: str = "fp32", patch_batch_size: int = 8,
+                 models_dir=MODELS_DIR, model: torch.nn.Module | None = None):
+        if patch_batch_size < 1:
+            raise ValueError("patch_batch_size must be >= 1")
+        self.device = device
+        self.patch_batch_size = patch_batch_size
+        self.models_dir = models_dir
+        self.unavailable_reason: str | None = None
+        self.dtype = runtime.DtypeDecision("fp32", "default")
+        self.model = model
+        if model is not None:  # pre-built module (tests)
+            self.model = model.to(device).eval()
+            return
+        try:
+            self._load(dtype)
+        except (gates.GateClosed, checkpoints.IntegrityError, upstream.UpstreamMissing, OSError) as exc:
+            self.unavailable_reason = str(exc)
+
+    @property
+    def available(self) -> bool:
+        return self.model is not None
+
+    def _load(self, requested_dtype: str) -> None:
+        gates.require(gates.MODEL_LICENCE)
+        manifest = checkpoints.load_manifest(self.models_dir)
+        backbone_dir = self.models_dir / BACKBONE_DIR
+        for rel in (f"{BACKBONE_DIR}/model.safetensors", f"{BACKBONE_DIR}/config.json"):
+            if rel not in manifest:
+                raise checkpoints.IntegrityError(f"{rel} not downloaded; run scripts/setup_models.py")
+            checkpoints.verify_file(self.models_dir / rel, manifest[rel])
+        upstream.ensure_on_path(upstream.PROBE)
+        runtime.go_offline()
+        from model.dino_classifier import dino_classifier  # upstream, unmodified
+
+        model = dino_classifier(model_name=str(backbone_dir), classifier_type="linear", feature_pooling="cls")
+        state = checkpoints.safe_torch_load(self.models_dir / CHECKPOINT, self.models_dir)
+        model.load_state_dict(state["model_state_dict"], strict=True)
+        checksums = {rel: manifest[rel]["sha256"] for rel in (CHECKPOINT, f"{BACKBONE_DIR}/model.safetensors")}
+        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, checksums, self.models_dir)
+        self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
+
+    @torch.no_grad()
+    def patch_logits(self, patches: torch.Tensor) -> torch.Tensor:
+        outputs = []
+        dtype = next(self.model.parameters()).dtype
+        for start in range(0, patches.shape[0], self.patch_batch_size):
+            batch = patches[start:start + self.patch_batch_size].to(self.device, dtype=dtype)
+            outputs.append(self.model(batch).squeeze(-1).float().cpu())
+        return torch.cat(outputs) if outputs else torch.zeros(0)
+
+    def predict(self, image: Image.Image) -> ProbeResult:
+        if not self.available:
+            raise RuntimeError(f"{self.name} unavailable: {self.unavailable_reason}")
+        patches = preprocess(image)
+        with runtime.MemoryProbe(self.device) as mem, runtime.Timer() as timer:
+            logits = self.patch_logits(patches)
+            runtime.sync(self.device)
+        logit, score = aggregate(logits)
+        return ProbeResult(
+            score=score, logit=logit,
+            label="AI-generated" if score > THRESHOLD else "real",
+            n_patches=int(patches.shape[0]),
+            run=RunInfo(timer.seconds, self.device, self.dtype.name, mem.peak_mb, mem.source),
+        )

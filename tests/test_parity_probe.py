@@ -1,0 +1,76 @@
+"""Licence-gated: PROBE adapter vs unmodified upstream evaluate_dino.py, and MPS vs CPU."""
+import json
+import subprocess
+import sys
+
+import pytest
+import torch
+
+from conftest import REPO, reference_dir
+from forensics import MODELS_DIR, images, probe
+
+pytestmark = pytest.mark.weights
+
+UPSTREAM_SCRIPT = r"""
+import json, sys, types
+import torch
+mpl = types.ModuleType("matplotlib"); plt = types.ModuleType("matplotlib.pyplot"); mpl.pyplot = plt
+sys.modules["matplotlib"] = mpl; sys.modules["matplotlib.pyplot"] = plt   # imported, never used for evaluation
+from forensics import upstream
+upstream.ensure_on_path(upstream.PROBE)
+import evaluate_dino as ev
+from torch.utils.data import DataLoader
+from model.dino_classifier import dino_classifier
+
+real, fake, ckpt, backbone = sys.argv[1:5]
+params = dict(blur_prob=0.0, blur_sig_min=0.0, blur_sig_max=3.0, blur_sig=0.0, jpeg_prob=0.0, jpeg_quality_min=60,
+              jpeg_quality_max=100, jpeg_quality=100, cutout_prob=0.0, cutout_ratio_min=0.1, cutout_ratio_max=0.5,
+              noise_prob=0.0, noise_std_min=0.0, noise_std_max=50.0, noise_std=0.0, resize_prob=0.0,
+              resize_scale_min=0.5, resize_scale_max=2.0, resize_scale=1.0, pad_mode="repeat")
+ev.dataset = ev.EvaluateDataset([real, fake], crop_size=336, fake_equal_real=False, data_augment_params=params)
+loader = DataLoader(ev.dataset, batch_size=8, shuffle=False, num_workers=0, collate_fn=ev.collate_fn)
+model = dino_classifier(model_name=backbone, classifier_type="linear", feature_pooling="cls")
+model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True)["model_state_dict"], strict=True)
+model.eval()
+*_, y_true, y_pred, _ = ev.evaluate(model, loader)
+print("JSON" + json.dumps(dict(zip(ev.dataset.image_paths, [float(p) for p in y_pred]))))
+"""
+
+
+@pytest.fixture(scope="module")
+def folders():
+    real, fake = reference_dir() / "real", reference_dir() / "fake"
+    if not (real.is_dir() and fake.is_dir()):
+        pytest.skip(f"reference images missing: {real} and {fake}")
+    return real, fake
+
+
+def _adapter_scores(device, paths):
+    detector = probe.ProbeDetector(device=device)
+    assert detector.available, detector.unavailable_reason
+    return {str(p): detector.predict(images.load_image(p.read_bytes())).score for p in paths}
+
+
+def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders):
+    real, fake = folders
+    out = subprocess.run(
+        [sys.executable, "-c", UPSTREAM_SCRIPT, str(real), str(fake),
+         str(MODELS_DIR / probe.CHECKPOINT), str(MODELS_DIR / probe.BACKBONE_DIR)],
+        capture_output=True, text=True, cwd=REPO,
+        env={"PYTHONPATH": str(REPO), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PATH": "/usr/bin:/bin"},
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    upstream_scores = json.loads(out.stdout.split("JSON", 1)[1])
+    paths = [p for folder in folders for p in sorted(folder.iterdir())
+             if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
+    ours = _adapter_scores("cpu", paths)
+    for path, score in upstream_scores.items():
+        assert ours[path] == pytest.approx(score, abs=1e-3), path
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_mps_matches_cpu(weights_ready, no_network, folders):
+    paths = sorted(p for p in folders[1].iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))[:4]
+    cpu, mps = _adapter_scores("cpu", paths), _adapter_scores("mps", paths)
+    for path in cpu:
+        assert mps[path] == pytest.approx(cpu[path], abs=0.01), path
