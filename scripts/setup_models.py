@@ -1,7 +1,7 @@
 """One-time setup: clone the pinned upstream repositories and download the weights.
 
-    python scripts/setup_models.py --code-only   # clone upstream code only (no licence gate)
-    python scripts/setup_models.py               # also download weights (needs licence gate)
+    python scripts/setup_models.py --code-only   # clone upstream code only
+    python scripts/setup_models.py               # also download weights
     python scripts/setup_models.py --verify      # re-check every file against models/manifest.json
 
 All downloads use HTTPS. Published SHA-256 hashes are checked where the host
@@ -30,7 +30,6 @@ from forensics.checkpoints import (  # noqa: E402
     verify_all,
     verify_file,
 )
-from forensics.gates import MODEL_LICENCE, GateClosed, require  # noqa: E402
 from forensics.upstream import UPSTREAMS, Upstream  # noqa: E402
 
 
@@ -174,7 +173,6 @@ def fetch_dinolizer(models_dir: Path, manifest: dict[str, dict]) -> None:
 
 def download_weights(models_dir: Path = MODELS_DIR) -> list[str]:
     """Download all weights; return a list of problems (empty if everything is ok)."""
-    require(MODEL_LICENCE)
     manifest = load_manifest(models_dir)
     problems = []
     for weight in WEIGHTS:
@@ -211,11 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.code_only:
         return 0
 
-    try:
-        problems = download_weights()
-    except GateClosed as exc:
-        print(f"Weights not downloaded: {exc}")
-        return 2
+    problems = download_weights()
     for problem in problems:
         print(f"MISSING {problem}")
     return 1 if problems else 0

@@ -46,7 +46,14 @@ def test_benchmark_rows_include_memory_and_device():
     assert {"device", "dtype", "time_s", "peak_mem_mb", "mem_source", "load_s"} <= set(rows[0])
 
 
-def test_main_reports_unavailable_models(tmp_path, permissions, capsys):
+def test_main_reports_unavailable_models(tmp_path, permissions, capsys, monkeypatch):
+    from forensics.registry import Loaded
+
+    class Unavailable:
+        available = False
+        unavailable_reason = "weights not downloaded (stub)"
+
+    monkeypatch.setattr(smoke, "build", lambda key, settings: Loaded(Unavailable()))
     image().save(tmp_path / "a.png")
     assert smoke.main(["--images", str(tmp_path), "--device", "cpu"]) == 1
     out = capsys.readouterr().out

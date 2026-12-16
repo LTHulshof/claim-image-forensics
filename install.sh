@@ -16,13 +16,6 @@ fi
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip check
 
-# Upstream code is cloned (read-only use) without the licence gate.
-.venv/bin/python scripts/setup_models.py --code-only
-
-# Weights are downloaded only when permissions.toml confirms the model licence.
-if .venv/bin/python -c "from forensics.gates import licence_confirmed; raise SystemExit(0 if licence_confirmed() else 1)"; then
-  .venv/bin/python scripts/setup_models.py
-else
-  echo "Model weights not downloaded: usage permission not confirmed in permissions.toml (see README)."
-fi
+# Pinned upstream code and model weights (HTTPS, checksums verified).
+.venv/bin/python scripts/setup_models.py
 echo "Installation complete. Start the app with: ./run.sh"

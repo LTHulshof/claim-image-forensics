@@ -11,7 +11,7 @@ This PoC does not copy or modify upstream code. `scripts/setup_models.py` clones
 
 Neither repository has a licence file, and neither do the PROBE weights on ModelScope. The DinoLizer files `networks/__init__.py` and `utils/normalization.py` carry a GRIP-UNINA (University Federico II of Naples) notice that refers to [LICENSE_OPEN.txt](https://www.grip.unina.it/download/LICENSE_OPEN.txt). That licence allows use for informational and nonprofit purposes only.
 
-Weights are therefore downloaded and models executed only when the licence gate in `permissions.toml` is confirmed (see README). Running the models on customer photographs needs a separate customer-data gate.
+The models are run on public test images for functional validation. Running them on customer photographs requires both the licence gate (usage permission confirmed by the authors) and the customer-data gate in `permissions.toml` (see README).
 
 ## PROBE-DINOv2 (`forensics/probe.py`)
 

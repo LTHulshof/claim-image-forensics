@@ -117,12 +117,6 @@ def test_window_batch_size_does_not_change_result(window_batch_size):
     assert np.allclose(ref.heatmap, res.heatmap, atol=1e-6)
 
 
-def test_unavailable_when_licence_gate_closed(permissions, tmp_path):
-    detector = dl.DinolizerDetector(models_dir=tmp_path)
-    assert not detector.available and "permission" in detector.unavailable_reason.lower()
-
-
-def test_unavailable_when_weights_missing(permissions, tmp_path):
-    permissions(licence=True)
-    detector = dl.DinolizerDetector(models_dir=tmp_path)
+def test_unavailable_when_weights_missing_regardless_of_gates(permissions, tmp_path):
+    detector = dl.DinolizerDetector(models_dir=tmp_path)  # gates closed: loading is not gated
     assert not detector.available and "not downloaded" in detector.unavailable_reason

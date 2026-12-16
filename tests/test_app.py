@@ -37,6 +37,13 @@ def _upload_and_run(at, choice="Both (sequential)"):
     at.run()
 
 
+def test_single_run_with_customer_source_refused_without_gates(app):
+    app.sidebar.radio(key="source").set_value("Customer photos").run()
+    _upload_and_run(app, "PROBE-DINOv2")
+    assert any("customer" in e.value.lower() or "permission" in e.value.lower() for e in app.error)
+    assert stubs.PREDICT_CALLS["n"] == 0
+
+
 def test_initial_page_shows_gates_and_no_errors(app):
     assert not app.exception
     warnings = " ".join(w.value for w in app.sidebar.warning)
@@ -104,7 +111,8 @@ def test_batch_tab_ten_images_table_csv_and_detail(app):
     assert stubs.PREDICT_CALLS["n"] == 18
 
 
-def test_dataset_tab_refused_while_gate_closed(app, dataset_tree):
+def test_customer_source_refused_while_gates_closed(app, dataset_tree):
+    app.sidebar.radio(key="source").set_value("Customer photos").run()
     app.text_input(key="dataset_path").input(str(dataset_tree)).run()
     app.button(key="dataset_run").click().run()
     assert not app.exception
@@ -113,7 +121,6 @@ def test_dataset_tab_refused_while_gate_closed(app, dataset_tree):
 
 
 def test_dataset_tab_public_run_shows_tables(app, dataset_tree, permissions):
-    permissions(licence=True)
     app.text_input(key="dataset_path").input(str(dataset_tree)).run()
     app.button(key="dataset_run").click().run()
     assert not app.exception

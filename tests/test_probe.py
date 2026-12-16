@@ -67,19 +67,12 @@ def test_predict_reports_run_info_and_label():
     assert result.label == ("AI-generated" if result.score > 0.5 else "real")
 
 
-def test_unavailable_when_licence_gate_closed(permissions, tmp_path):
-    detector = probe.ProbeDetector(models_dir=tmp_path)
-    assert not detector.available
-    assert "permission" in detector.unavailable_reason.lower()
-    with pytest.raises(RuntimeError, match="unavailable"):
-        detector.predict(_image(400, 400))
-
-
-def test_unavailable_when_weights_missing(permissions, tmp_path):
-    permissions(licence=True)
-    detector = probe.ProbeDetector(models_dir=tmp_path)
+def test_unavailable_when_weights_missing_regardless_of_gates(permissions, tmp_path):
+    detector = probe.ProbeDetector(models_dir=tmp_path)  # gates closed: loading is not gated
     assert not detector.available
     assert "not downloaded" in detector.unavailable_reason
+    with pytest.raises(RuntimeError, match="unavailable"):
+        detector.predict(_image(400, 400))
 
 
 def test_load_image_applies_exif_orientation():

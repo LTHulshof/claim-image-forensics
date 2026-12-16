@@ -1,5 +1,6 @@
 # Copy to permissions.toml (gitignored) and fill in ONLY after permission is confirmed.
-# Both gates are independent. Claude never edits permissions.toml.
+# Test images need no gate. Customer photographs need BOTH gates.
+# Claude never edits permissions.toml.
 
 [model_licence]
 # Usage permission for the PROBE-DINOv2 and DinoLizer code and weights,

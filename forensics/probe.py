@@ -15,7 +15,7 @@ import torch
 import torchvision.transforms as T
 from PIL import Image
 
-from forensics import MODELS_DIR, checkpoints, gates, runtime, upstream
+from forensics import MODELS_DIR, checkpoints, runtime, upstream
 from forensics.results import THRESHOLD, ProbeResult, RunInfo
 
 CROP_SIZE = 336
@@ -80,7 +80,7 @@ class ProbeDetector:
             return
         try:
             self._load(dtype)
-        except (gates.GateClosed, checkpoints.IntegrityError, upstream.UpstreamMissing, OSError) as exc:
+        except (checkpoints.IntegrityError, upstream.UpstreamMissing, OSError) as exc:
             self.unavailable_reason = str(exc)
 
     @property
@@ -88,7 +88,6 @@ class ProbeDetector:
         return self.model is not None
 
     def _load(self, requested_dtype: str) -> None:
-        gates.require(gates.MODEL_LICENCE)
         manifest = checkpoints.load_manifest(self.models_dir)
         backbone_dir = self.models_dir / BACKBONE_DIR
         for rel in (f"{BACKBONE_DIR}/model.safetensors", f"{BACKBONE_DIR}/config.json"):

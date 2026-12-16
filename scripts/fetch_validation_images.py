@@ -6,8 +6,7 @@ real/  : CC-licensed photographs from Wikimedia Commons (SHA-1 verified against
          the hash Commons publishes; attribution written to ATTRIBUTION.csv).
 fake/  : the AI-generated upstream examples from third_party/dinolizer/image_examples.
 
-Images are stored outside the repository. Downloading them does not run any
-model; running the models on them still needs the licence gate.
+Images are stored outside the repository.
 """
 from __future__ import annotations
 

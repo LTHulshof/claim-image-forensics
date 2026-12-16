@@ -1,4 +1,4 @@
-"""Licence-gated: PROBE adapter vs unmodified upstream evaluate_dino.py, and MPS vs CPU."""
+"""Weight-gated: PROBE adapter vs unmodified upstream evaluate_dino.py, and MPS vs CPU."""
 import json
 import subprocess
 import sys

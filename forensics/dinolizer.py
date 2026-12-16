@@ -20,7 +20,7 @@ import torch.nn as nn
 from PIL import Image
 from scipy.special import softmax
 
-from forensics import MODELS_DIR, checkpoints, gates, runtime, upstream
+from forensics import MODELS_DIR, checkpoints, runtime, upstream
 from forensics.results import THRESHOLD, DinolizerResult, RunInfo
 
 WINDOW = 504
@@ -120,7 +120,7 @@ class DinolizerDetector:
             return
         try:
             self._load(dtype)
-        except (gates.GateClosed, checkpoints.IntegrityError, upstream.UpstreamMissing, OSError,
+        except (checkpoints.IntegrityError, upstream.UpstreamMissing, OSError,
                 ModuleNotFoundError) as exc:
             self.unavailable_reason = str(exc)
 
@@ -135,7 +135,6 @@ class DinolizerDetector:
         return matches[0].parent.parent
 
     def _load(self, requested_dtype: str) -> None:
-        gates.require(gates.MODEL_LICENCE)
         weights_root = self._config_dir()
         upstream.ensure_on_path(upstream.DINOLIZER)
         runtime.go_offline()

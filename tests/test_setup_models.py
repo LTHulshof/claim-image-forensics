@@ -6,7 +6,6 @@ import pytest
 
 import setup_models
 from forensics.checkpoints import IntegrityError
-from forensics.gates import GateClosed
 
 PAYLOAD = bytes(range(256)) * 40
 
@@ -73,10 +72,16 @@ def test_fetch_weight_records_hash_when_none_published(tmp_path, fake_http):
     assert manifest["c/w.bin"]["sha256_source"] == "recorded at first download"
 
 
-def test_download_weights_refused_while_licence_gate_closed(tmp_path, permissions, fake_http):
-    with pytest.raises(GateClosed):
-        setup_models.download_weights(tmp_path)
-    assert fake_http == []
+def test_download_weights_needs_no_gate_and_reports_problems(tmp_path, permissions, fake_http, monkeypatch):
+    good = setup_models.WeightFile("a/w.bin", "https://example.org/w", len(PAYLOAD),
+                                   hashlib.sha256(PAYLOAD).hexdigest(), "test")
+    bad = setup_models.WeightFile("b/w.bin", "https://example.org/w", len(PAYLOAD), "0" * 64, "test")
+    monkeypatch.setattr(setup_models, "WEIGHTS", (good, bad))
+    monkeypatch.setattr(setup_models, "fetch_dinolizer", lambda models_dir, manifest: None)
+    problems = setup_models.download_weights(tmp_path)
+    assert (tmp_path / "a/w.bin").exists()
+    assert len(problems) == 1 and problems[0].startswith("b/w.bin")
+    assert "a/w.bin" in setup_models.load_manifest(tmp_path)
 
 
 def _zip(tmp_path, name, data=b"x"):

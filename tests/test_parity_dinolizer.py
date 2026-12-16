@@ -1,4 +1,4 @@
-"""Licence-gated: DinoLizer adapter vs unmodified upstream test.py (binary masks), and MPS vs CPU."""
+"""Weight-gated: DinoLizer adapter vs unmodified upstream test.py (binary masks), and MPS vs CPU."""
 import os
 import shutil
 import subprocess

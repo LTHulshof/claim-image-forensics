@@ -1,8 +1,11 @@
 """Two independent permission gates, read from the gitignored permissions.toml.
 
-- model_licence: usage permission for the unlicensed upstream code and weights.
-  Without it, weights are not downloaded and models are not loaded.
+- model_licence: usage permission for the unlicensed upstream code and weights,
+  confirmed by the authors.
 - customer_data: permission to process customer photographs with these models.
+
+Test images (source 'public') need no gate. Customer photographs (source
+'customer') need both gates.
 
 The file is edited only by the user.
 """
@@ -72,9 +75,9 @@ def require(name: str, path: Path | None = None) -> Gate:
 
 
 def require_for_source(source: str, path: Path | None = None) -> None:
-    """Data source 'public' needs the licence gate; 'customer' needs both gates."""
+    """Source 'public' (test images) needs no gate; 'customer' needs both gates."""
     if source not in ("public", "customer"):
         raise ValueError("source must be 'public' or 'customer'")
-    require(MODEL_LICENCE, path)
     if source == "customer":
+        require(MODEL_LICENCE, path)
         require(CUSTOMER_DATA, path)

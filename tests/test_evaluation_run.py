@@ -10,9 +10,15 @@ def _detectors():
     return {"probe": stubs.probe_stub(), "dinolizer": stubs.dinolizer_stub()}
 
 
-def test_evaluate_refused_while_licence_gate_closed(dataset_tree, permissions):
-    with pytest.raises(GateClosed):
-        run.evaluate(dataset.scan(dataset_tree), _detectors(), "public")
+def test_public_test_images_need_no_gate(dataset_tree, permissions):
+    df = run.evaluate(dataset.scan(dataset_tree), _detectors(), "public")
+    assert len(df) == 8
+
+
+def test_customer_source_needs_licence_gate(dataset_tree, permissions):
+    permissions(licence=False, customer=True)
+    with pytest.raises(GateClosed, match="Model usage"):
+        run.evaluate(dataset.scan(dataset_tree), _detectors(), "customer")
 
 
 def test_customer_source_needs_customer_gate(dataset_tree, permissions):
@@ -22,7 +28,6 @@ def test_customer_source_needs_customer_gate(dataset_tree, permissions):
 
 
 def test_evaluate_public_dataset_with_stubs(dataset_tree, permissions):
-    permissions(licence=True)
     df = run.evaluate(dataset.scan(dataset_tree), _detectors(), "public", image_batch_size=3)
     assert len(df) == 8
     assert {"category", "manipulation_type", "path", "loc_f1", "loc_iou", "gt_area_pct"} <= set(df.columns)
@@ -42,8 +47,14 @@ def test_cli_refuses_customer_source_without_gate(dataset_tree, permissions, tmp
     assert not (tmp_path / "r.csv").exists()
 
 
-def test_cli_reports_unavailable_models(dataset_tree, permissions, tmp_path, capsys):
-    permissions(licence=True)
+def test_cli_reports_unavailable_models(dataset_tree, permissions, tmp_path, capsys, monkeypatch):
+    from forensics.registry import Loaded
+
+    class Unavailable:
+        available = False
+        unavailable_reason = "weights not downloaded (stub)"
+
+    monkeypatch.setattr(run, "build", lambda key, settings: Loaded(Unavailable()))
     code = run.main(["--dataset", str(dataset_tree), "--source", "public", "--out", str(tmp_path / "r.csv"),
                      "--device", "cpu"])
     assert code == 1 and "unavailable" in capsys.readouterr().out

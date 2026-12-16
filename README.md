@@ -9,7 +9,7 @@ The question is whether these models detect (a) fully AI-generated damage photos
 
 Everything runs on this machine: native Python on macOS with Apple-GPU (MPS) acceleration and a CPU fallback. The app never calls an external inference service, never stores uploaded photos, and sends no telemetry.
 
-> **Status: models not yet enabled.** Neither upstream repository has a licence, and part of the DinoLizer code is under a nonprofit-only licence ([details](docs/upstream-changes.md#licensing-status)). Weights are downloaded and models run only after usage permission is confirmed (see [Permissions](#permissions)). Until then the app runs, but it shows both models as *unavailable*. It never shows simulated scores.
+> **Licensing.** Neither upstream repository has a licence, and part of the DinoLizer code is under a nonprofit-only licence ([details](docs/upstream-changes.md#licensing-status)). The models can be run on public test images. Running them on customer photographs is blocked until usage permission and customer-data permission are both confirmed (see [Permissions](#permissions)). If a model's weights are missing, the app shows it as *unavailable*; it never shows simulated scores.
 
 ## Requirements
 
@@ -27,12 +27,10 @@ This script:
 - creates `.venv` with Python 3.11;
 - installs the exact pinned versions from `requirements.txt`;
 - clones both upstream repositories at fixed commits into `third_party/`, which is not committed;
-- downloads the weights into `models/` (not committed) over HTTPS, checking their hashes, but only if the model licence is confirmed in `permissions.toml`.
-
-Once permission is confirmed, download the weights:
+- downloads the weights into `models/` (not committed) over HTTPS, checking their hashes.
 
 ```bash
-.venv/bin/python scripts/setup_models.py            # download + verify
+.venv/bin/python scripts/setup_models.py            # download + verify (also run by install.sh)
 .venv/bin/python scripts/setup_models.py --verify   # re-check all files later
 ```
 
@@ -66,6 +64,7 @@ The sidebar holds:
 - **Device:** MPS or CPU.
 - **Precision:** FP32 by default. FP16 is used only after a passed FP16 validation.
 - **Three independent batch sizes:** images per chunk, PROBE patches per forward pass, and DinoLizer windows per forward pass.
+- **Data source:** test images (public) or customer photos. Customer photos need both permissions.
 - **Permission status** for both gates.
 - **Save heatmaps to disk:** off by default. Photos themselves are never saved.
 
@@ -91,7 +90,7 @@ Missing folders are skipped. Run it from the **Dataset** tab, or from the comman
 .venv/bin/python -m evaluation.run --dataset ~/path/to/my-dataset --source public --out results.csv
 ```
 
-- `--source customer` is required for customer photographs. It needs the customer-data permission as well as the model licence.
+- Use `--source public` for test images (no permission needed) and `--source customer` for customer photographs, which needs both the model-licence and customer-data permissions.
 - **Output:** a per-image CSV, plus a summary CSV with these tables:
   - **comparisons:** AUC and accuracy at 0.5 for AI vs genuine, overall and per category pair;
   - **by_category**;
@@ -104,14 +103,14 @@ The scores are **uncalibrated** for car damage photos: both models were trained 
 
 ## Permissions
 
-Copy `permissions.example.toml` to `permissions.toml`. That file is gitignored and edited only by the person responsible. It has two independent gates:
+Test images (data source *public*) need no permission. Customer photographs (data source *customer*) are processed only when both gates are open. Copy `permissions.example.toml` to `permissions.toml`. That file is gitignored and edited only by the person responsible.
 
-| Gate | Opens | Set when |
-|------|-------|----------|
-| `[model_licence]` | weight download, model loading and execution | both author groups (PROBE; DinoLizer, including the GRIP-UNINA code) have confirmed usage permission |
-| `[customer_data]` | `--source customer` / the Dataset tab with customer data | processing customer photographs with these models is approved |
+| Gate | Set when |
+|------|----------|
+| `[model_licence]` | both author groups (PROBE; DinoLizer, including the GRIP-UNINA code) have confirmed usage permission |
+| `[customer_data]` | processing customer photographs with these models is approved |
 
-A gate is open only with `confirmed = true` and a date. A draft permission request to the authors is kept outside this repository.
+A gate is open only with `confirmed = true` and a date. The data-source choice applies to the Single image, Batch and Dataset tabs and to `evaluation.run`. A draft permission request to the authors is kept outside this repository.
 
 ## Benchmark and FP16
 
@@ -120,7 +119,7 @@ A gate is open only with `confirmed = true` and a date. A draft permission reque
 .venv/bin/python -m forensics.smoke --images ~/claim-forensics-data/public/fake --validate-fp16
 ```
 
-The benchmark prints load time and memory, per-image time, peak memory, and the MPS-vs-CPU difference. FP16 validation compares FP16 with FP32 on at least 8 images. FP16 can be selected only if the validation passed for the exact checkpoints. **Measured timings: pending**, because the models are not enabled yet.
+The benchmark prints load time and memory, per-image time, peak memory, and the MPS-vs-CPU difference. FP16 validation compares FP16 with FP32 on at least 8 images. FP16 can be selected only if the validation passed for the exact checkpoints.
 
 ## Validation images
 
@@ -136,7 +135,7 @@ The benchmark prints load time and memory, per-image time, peak memory, and the 
 
 ```bash
 .venv/bin/python -m pytest              # unit tests: stand-in models, no weights, no network
-.venv/bin/python -m pytest -m weights   # needs the licence gate + weights
+.venv/bin/python -m pytest -m weights   # needs the downloaded weights
 ```
 
 The `weights` suite checks the adapters against the unmodified upstream code: PROBE scores within 1e-3, and DinoLizer binary masks with IoU ≥ 0.99. It also checks MPS against CPU. All of it runs with outbound network connections blocked.
@@ -153,6 +152,6 @@ install.sh / run.sh        one-time install / offline start
 forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
 evaluation/                dataset scan, metrics, CLI
 scripts/                   setup_models.py, fetch_validation_images.py
-tests/                     unit tests and licence-gated parity tests
+tests/                     unit tests and weight-gated parity tests
 docs/upstream-changes.md   deviations, compatibility notes, licensing status
 ```

@@ -52,11 +52,9 @@ def reference_dir() -> Path:
 
 @pytest.fixture
 def weights_ready():
-    """Skip unless the licence gate is open and the weights verify."""
-    from forensics import checkpoints, gates
+    """Skip unless the weights are downloaded and verify."""
+    from forensics import checkpoints
 
-    if not gates.licence_confirmed():
-        pytest.skip("licence gate closed: model usage permission not confirmed")
     results = checkpoints.verify_all()
     if not results or any(results.values()):
         pytest.skip("weights missing or failing verification; run scripts/setup_models.py")

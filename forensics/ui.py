@@ -27,7 +27,10 @@ def _detector(factory: Factory, key: str, settings: Settings):
     return _load(factory_id, key, settings, factory).detector
 
 
-def sidebar() -> tuple[Settings, Path | None]:
+SOURCES = {"Test images (public)": "public", "Customer photos": "customer"}
+
+
+def sidebar() -> tuple[Settings, Path | None, str]:
     import torch
 
     sb = st.sidebar
@@ -41,6 +44,9 @@ def sidebar() -> tuple[Settings, Path | None]:
     image_bs = sb.number_input("Image batch size", min_value=1, max_value=64, value=4)
     probe_bs = sb.number_input("PROBE patch batch size", min_value=1, max_value=128, value=8)
     dino_bs = sb.number_input("DinoLizer window batch size", min_value=1, max_value=128, value=4)
+    sb.subheader("Data")
+    source = SOURCES[sb.radio("Data source", list(SOURCES), key="source",
+                              help="Customer photos need the model-licence and customer-data permissions.")]
     sb.subheader("Permissions")
     for name, label in ((gates.MODEL_LICENCE, "Model licence"), (gates.CUSTOMER_DATA, "Customer data")):
         gate = gates.read_gate(name)
@@ -53,7 +59,7 @@ def sidebar() -> tuple[Settings, Path | None]:
         folder = Path(sb.text_input("Heatmap folder", str(Path.home() / "claim-forensics-data" / "heatmaps")))
     settings = Settings(device=device, dtype=dtype, image_batch_size=int(image_bs),
                         probe_patch_batch_size=int(probe_bs), dinolizer_window_batch_size=int(dino_bs))
-    return settings, folder
+    return settings, folder, source
 
 
 def model_status(factory: Factory, settings: Settings, keys) -> dict:
@@ -98,7 +104,16 @@ def show_dinolizer(image, result: DinolizerResult, key: str) -> None:
     st.caption(f"{result.n_windows} windows · {run_info(result)}")
 
 
-def single_tab(factory: Factory, settings: Settings, save_folder: Path | None) -> None:
+def allowed(source: str) -> bool:
+    try:
+        gates.require_for_source(source)
+        return True
+    except gates.GateClosed as exc:
+        st.error(str(exc))
+        return False
+
+
+def single_tab(factory: Factory, settings: Settings, save_folder: Path | None, source: str) -> None:
     upload = st.file_uploader("Photo (JPEG or PNG)", type=["jpg", "jpeg", "png"], key="single_upload")
     choice = st.radio("Model", list(CHOICES), horizontal=True, key="single_choice")
     if upload is None:
@@ -112,7 +127,7 @@ def single_tab(factory: Factory, settings: Settings, save_folder: Path | None) -
 
     results = st.session_state.setdefault("single_results", {})
     run_key = (upload.file_id, dataclasses.astuple(settings))
-    if st.button("Run", key="single_run", type="primary"):
+    if st.button("Run", key="single_run", type="primary") and allowed(source):
         detectors = model_status(factory, settings, CHOICES[choice])
         for key, detector in detectors.items():
             with st.spinner(f"Running {MODEL_NAMES[key]}…"):
@@ -149,7 +164,7 @@ def show_batch_detail(items: list[batch.BatchItem]) -> None:
                  f"{run_info(item.dinolizer)}")
 
 
-def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None) -> None:
+def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None, source: str) -> None:
     uploads = st.file_uploader("Photos (JPEG or PNG)", type=["jpg", "jpeg", "png"],
                                accept_multiple_files=True, key="batch_upload")
     choice = st.radio("Model", list(CHOICES), horizontal=True, key="batch_choice", index=2)
@@ -157,7 +172,7 @@ def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None) ->
     if not uploads:
         return
     run_key = (tuple(u.file_id for u in uploads), choice, dataclasses.astuple(settings))
-    if st.button(f"Run batch ({len(uploads)} images)", key="batch_run", type="primary"):
+    if st.button(f"Run batch ({len(uploads)} images)", key="batch_run", type="primary") and allowed(source):
         detectors = model_status(factory, settings, CHOICES[choice])
         if detectors:
             bar = st.progress(0.0, text="Starting…")
@@ -184,7 +199,7 @@ def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None) ->
     show_batch_detail(items)
 
 
-def dataset_tab(factory: Factory, settings: Settings) -> None:
+def dataset_tab(factory: Factory, settings: Settings, source: str) -> None:
     from evaluation import metrics
     from evaluation.dataset import scan
     from evaluation.run import evaluate, summary_csv
@@ -192,8 +207,7 @@ def dataset_tab(factory: Factory, settings: Settings) -> None:
     st.write("Local folder with `original/`, `synthetic/`, `edited/`, `benign/` and optional `masks/` "
              "and `labels.csv`. Images are read in place; nothing is copied.")
     path = st.text_input("Dataset folder", key="dataset_path")
-    source = st.radio("Data source", ["public", "customer"], horizontal=True, key="dataset_source",
-                      help="'customer' needs the customer-data permission as well as the model licence.")
+    st.caption(f"Data source: **{source}** (sidebar).")
     choice = st.radio("Model", list(CHOICES), horizontal=True, key="dataset_choice", index=2)
     if not path or not st.button("Evaluate dataset", key="dataset_run", type="primary"):
         stored = st.session_state.get("dataset")
@@ -243,11 +257,11 @@ def render(factory: Factory) -> None:
     st.set_page_config(page_title="Claim image forensics", layout="wide")
     st.title("Claim image forensics")
     st.caption("Local PoC · PROBE-DINOv2 + DinoLizer · all processing on this machine, no uploads stored.")
-    settings, save_folder = sidebar()
+    settings, save_folder, source = sidebar()
     single, multi, dataset = st.tabs(["Single image", "Batch", "Dataset"])
     with single:
-        single_tab(factory, settings, save_folder)
+        single_tab(factory, settings, save_folder, source)
     with multi:
-        batch_tab(factory, settings, save_folder)
+        batch_tab(factory, settings, save_folder, source)
     with dataset:
-        dataset_tab(factory, settings)
+        dataset_tab(factory, settings, source)

@@ -30,9 +30,12 @@ def test_require_raises_with_hint(permissions):
         gates.require(gates.MODEL_LICENCE)
 
 
+def test_public_source_needs_no_gate(permissions):
+    gates.require_for_source("public")
+
+
 def test_customer_source_needs_both_gates(permissions):
     permissions(licence=True, customer=False)
-    gates.require_for_source("public")
     with pytest.raises(gates.GateClosed, match="customer data"):
         gates.require_for_source("customer")
     permissions(licence=False, customer=True)
