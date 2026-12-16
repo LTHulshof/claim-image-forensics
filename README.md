@@ -1,0 +1,158 @@
+# Claim image forensics (local PoC)
+
+A small local web app that tests whether two research models can spot manipulated car damage photos:
+
+- **PROBE-DINOv2** ([paper](https://arxiv.org/abs/2605.24906), [code](https://github.com/Amamiya-C/PROBE-AIGI-Detection)) gives each image an AI-generated score.
+- **DinoLizer** ([paper](https://arxiv.org/abs/2511.20722), [code](https://github.com/anonyme610/dinolizer)) produces a heatmap of AI-manipulated regions and a binary mask.
+
+The question is whether these models detect (a) fully AI-generated damage photos and (b) genuine photos with damage added or exaggerated by AI.
+
+Everything runs on this machine: native Python on macOS with Apple-GPU (MPS) acceleration and a CPU fallback. The app never calls an external inference service, never stores uploaded photos, and sends no telemetry.
+
+> **Status: models not yet enabled.** Neither upstream repository has a licence, and part of the DinoLizer code is under a nonprofit-only licence ([details](docs/upstream-changes.md#licensing-status)). Weights are downloaded and models run only after usage permission is confirmed (see [Permissions](#permissions)). Until then the app runs, but it shows both models as *unavailable*. It never shows simulated scores.
+
+## Requirements
+
+- macOS on Apple Silicon (tested on an M-series MacBook Air with 24 GB of memory)
+- Python 3.11: `brew install python@3.11`
+- About 4 GB of disk space for the weights
+
+## Install (one-time, needs internet)
+
+```bash
+./install.sh
+```
+
+This script:
+- creates `.venv` with Python 3.11;
+- installs the exact pinned versions from `requirements.txt`;
+- clones both upstream repositories at fixed commits into `third_party/`, which is not committed;
+- downloads the weights into `models/` (not committed) over HTTPS, checking their hashes, but only if the model licence is confirmed in `permissions.toml`.
+
+Once permission is confirmed, download the weights:
+
+```bash
+.venv/bin/python scripts/setup_models.py            # download + verify
+.venv/bin/python scripts/setup_models.py --verify   # re-check all files later
+```
+
+| File | Source | Integrity check |
+|------|--------|-----------------|
+| PROBE `DINOv2_best_model_step_34999.pth` (1.2 GB) | ModelScope, pinned revision | published SHA-256 |
+| `facebook/dinov2-with-registers-large` backbone (Apache-2.0) | Hugging Face, pinned revision | published SHA-256 |
+| DinoLizer weights | Université de Lille Nextcloud share | SHA-256 recorded on first download |
+
+Every checkpoint is checked against `models/manifest.json` before each load. It is then loaded with `torch.load(weights_only=True)`.
+
+## Start (offline)
+
+```bash
+./run.sh
+```
+
+Then open http://localhost:8501. The app listens on 127.0.0.1 only. `run.sh` never installs or downloads anything: it switches Hugging Face, timm and Streamlit to offline mode with telemetry off, then starts Streamlit.
+
+## Using the app
+
+- **Single image:** upload a JPEG or PNG and choose PROBE, DinoLizer or both (they run one after the other). You see:
+  - the photo;
+  - the PROBE score, P(AI-generated), with a label at threshold 0.5;
+  - the DinoLizer overlay, as a heatmap or a mask, with an opacity slider;
+  - per model: inference time, device, precision and peak memory.
+- **Batch:** upload several images. They are processed in chunks of the *image batch size* (default 4). The results table can be downloaded as CSV. A failing image gets an `error` value and doesn't stop the batch.
+- **Dataset:** evaluate a local folder (see below), with summary tables and CSV export.
+
+The sidebar holds:
+- **Device:** MPS or CPU.
+- **Precision:** FP32 by default. FP16 is used only after a passed FP16 validation.
+- **Three independent batch sizes:** images per chunk, PROBE patches per forward pass, and DinoLizer windows per forward pass.
+- **Permission status** for both gates.
+- **Save heatmaps to disk:** off by default. Photos themselves are never saved.
+
+CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype`.
+
+## Dataset evaluation
+
+Keep datasets outside this repository. Layout:
+
+```
+my-dataset/
+  original/    genuine photographs
+  synthetic/   fully AI-generated photographs
+  edited/      genuine photographs with AI-manipulated regions
+  benign/      conventionally edited or recompressed photographs
+  masks/       optional ground-truth masks for edited/ (same file stem, any value > 0 = manipulated)
+  labels.csv   optional: filename,manipulation_type (e.g. edited/x.jpg,inpaint-added-dent)
+```
+
+Missing folders are skipped. Run it from the **Dataset** tab, or from the command line:
+
+```bash
+.venv/bin/python -m evaluation.run --dataset ~/path/to/my-dataset --source public --out results.csv
+```
+
+- `--source customer` is required for customer photographs. It needs the customer-data permission as well as the model licence.
+- **Output:** a per-image CSV, plus a summary CSV with these tables:
+  - **comparisons:** AUC and accuracy at 0.5 for AI vs genuine, overall and per category pair;
+  - **by_category**;
+  - **by_manipulation_type**;
+  - **by_area:** edited images grouped by ground-truth manipulated area (<1%, 1–5%, 5–20%, >20%).
+
+  Each group reports score summaries, the detection rate, AUC against the genuine images, localisation F1/IoU, mean time and peak memory.
+
+The scores are **uncalibrated** for car damage photos: both models were trained on general benchmarks.
+
+## Permissions
+
+Copy `permissions.example.toml` to `permissions.toml`. That file is gitignored and edited only by the person responsible. It has two independent gates:
+
+| Gate | Opens | Set when |
+|------|-------|----------|
+| `[model_licence]` | weight download, model loading and execution | both author groups (PROBE; DinoLizer, including the GRIP-UNINA code) have confirmed usage permission |
+| `[customer_data]` | `--source customer` / the Dataset tab with customer data | processing customer photographs with these models is approved |
+
+A gate is open only with `confirmed = true` and a date. A draft permission request to the authors is kept outside this repository.
+
+## Benchmark and FP16
+
+```bash
+.venv/bin/python -m forensics.smoke --images ~/claim-forensics-data/public/real --device both
+.venv/bin/python -m forensics.smoke --images ~/claim-forensics-data/public/fake --validate-fp16
+```
+
+The benchmark prints load time and memory, per-image time, peak memory, and the MPS-vs-CPU difference. FP16 validation compares FP16 with FP32 on at least 8 images. FP16 can be selected only if the validation passed for the exact checkpoints. **Measured timings: pending**, because the models are not enabled yet.
+
+## Validation images
+
+```bash
+.venv/bin/python scripts/fetch_validation_images.py
+```
+
+- **Destination:** `~/claim-forensics-data/public/`, outside the repository.
+- **Genuine photos** (`real/`): CC-licensed damaged-car photographs from Wikimedia Commons, listed with author and licence in [`validation_sources.csv`](validation_sources.csv). Each file is SHA-1-verified, and attribution is written to `ATTRIBUTION.csv`. Wikimedia may rate-limit downloads; run the script again later and it fetches only the missing files.
+- **AI-generated examples** (`fake/`): copied from the DinoLizer repository's `image_examples/`.
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest              # unit tests: stand-in models, no weights, no network
+.venv/bin/python -m pytest -m weights   # needs the licence gate + weights
+```
+
+The `weights` suite checks the adapters against the unmodified upstream code: PROBE scores within 1e-3, and DinoLizer binary masks with IoU ≥ 0.99. It also checks MPS against CPU. All of it runs with outbound network connections blocked.
+
+## How the upstream models are used
+
+The upstream code is not copied or modified. The adapters in `forensics/` import the upstream model classes from `third_party/`. They re-implement only the per-image inference path, keeping the original methods. Every deviation (device, precision, batching, offline loading) and every compatibility issue is listed in [docs/upstream-changes.md](docs/upstream-changes.md).
+
+## Project layout
+
+```
+app.py                     Streamlit entry point
+install.sh / run.sh        one-time install / offline start
+forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
+evaluation/                dataset scan, metrics, CLI
+scripts/                   setup_models.py, fetch_validation_images.py
+tests/                     unit tests and licence-gated parity tests
+docs/upstream-changes.md   deviations, compatibility notes, licensing status
+```
