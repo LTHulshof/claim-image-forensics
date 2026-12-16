@@ -117,3 +117,20 @@ def test_ensure_on_path_rejects_wrong_commit(tmp_path):
 def test_ensure_on_path_accepts_pinned_checkout():
     root = upstream.ensure_on_path(upstream.PROBE)
     assert (root / "model" / "dino_classifier.py").exists()
+
+
+def test_repeated_go_offline_does_not_warn(monkeypatch, caplog):
+    import transformers  # noqa: F401  (already imported is fine once offline was set first)
+
+    runtime.go_offline()
+    caplog.clear()
+    runtime.go_offline()
+    assert "imported before go_offline" not in caplog.text
+
+
+def test_go_offline_warns_when_set_too_late(monkeypatch, caplog):
+    import transformers  # noqa: F401
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    runtime.go_offline()
+    assert "imported before go_offline" in caplog.text

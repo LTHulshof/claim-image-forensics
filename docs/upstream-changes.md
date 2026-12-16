@@ -32,7 +32,7 @@ Method preserved, at `evaluate_dino.py` defaults:
 | `transformers` pinned to 4.56.0, PROBE's own version (with `huggingface-hub` 0.34.3 and `tokenizers` 0.22.2) | The checkpoint uses transformers 4.x parameter names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed. With 4.56.0 the original keys load with `strict=True`; no keys are renamed. |
 | `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. Upstream relied on the torch default. |
 | FP32 by default; FP16 only after `--validate-fp16` passes | Upstream ran FP32 too. |
-| EXIF orientation applied when decoding | Smartphone photos; this is the only preprocessing added beyond upstream. |
+| EXIF orientation applied when decoding (both adapters) | Smartphone photos; this is the only preprocessing added beyond upstream. Upstream ignores EXIF, so for a photo with an orientation tag the input differs from upstream. The parity images carry no orientation tag. |
 | Not used: `EvaluateDataset` sampling (`fake_equal_real`), labels taken from paths, dataset metrics | Dataset evaluation is done in `evaluation/`. |
 
 ## DinoLizer (`forensics/dinolizer.py`)
@@ -53,7 +53,8 @@ Method preserved:
 | Windows go through the model in chunks of `dinolizer_window_batch_size` (default 4) instead of 50 | Memory control; the result is unchanged (unit-tested). |
 | The continuous class-2 probability is kept as the heatmap, and resized back to the original resolution | Upstream writes only the binary mask, at processing resolution. The parity test compares binary masks at processing resolution (`predict_processed`). |
 | Mask and scores computed on the heatmap at the original resolution | So the overlay and the area % match the uploaded photo. |
-| Checkpoint loaded with `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. If the Lightning checkpoint needs extra types, they are listed in `CHECKPOINT_ALLOWED_GLOBALS` and recorded here. **Allowlist: none so far** (checkpoint not yet downloaded). |
+| Checkpoint loaded with `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. **Allowlist: none needed**: the downloaded checkpoint loads with `weights_only=True` as is. |
+| Weights stored as `models/dinolizer/dinolizer.ckpt`; `norm_type` read from the pinned upstream `weights/BFREE_dino2reg4/config.yaml` | The Nextcloud share serves one torch checkpoint, not an archive. Upstream `test.py` likewise takes the checkpoint from `--weights` and uses the config only for `norm_type` (`resnet`). |
 
 ## Compatibility issues found
 
@@ -66,12 +67,35 @@ Method preserved:
 - **transformers 5 parameter names:** the PROBE checkpoint was saved with transformers 4.x names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed (`q_proj`, `o_proj`), so a strict load fails under transformers 5. Resolved by pinning PROBE's own versions (transformers 4.56.0, huggingface-hub 0.34.3, tokenizers 0.22.2).
 - **No remote code:** upstream calls `AutoModel.from_pretrained` without `trust_remote_code`, so it stays False. In addition, the adapter refuses a backbone `config.json` that declares custom code (`auto_map`).
 
+## Measured differences (2026-12-16, MacBook Air M5)
+
+These were measured with `pytest -m weights` and `forensics.smoke --validate-fp16`. Images:
+- PROBE: 4 CC-licensed damaged-car photos from Wikimedia Commons, scaled to at most 1024 px, plus the 16 AI-edited examples from DinoLizer's `image_examples/`.
+- DinoLizer: the 16 examples. FP16 used the 16 examples for both models.
+
+The upstream reference runs the unmodified upstream code in FP32 on CPU. All runs used identical images, weights, preprocessing, window size (504) and stride (128).
+
+| Model | Comparison | n | Result |
+|-------|-----------|---|--------|
+| PROBE | adapter vs upstream `evaluate_dino.py` functions (CPU, FP32) | 20 | max \|Δscore\| 2.5 × 10⁻⁶, mean 3.0 × 10⁻⁷ |
+| PROBE | MPS vs CPU (FP32) | 20 | max \|Δscore\| 1.0 × 10⁻⁵, mean 1.6 × 10⁻⁶ |
+| PROBE | FP16 vs FP32 (MPS) | 16 | max \|Δscore\| 2.7 × 10⁻³ (criterion ≤ 0.01): **passed** |
+| DinoLizer | adapter vs upstream `test.py`: binary mask (CPU, FP32) | 16 | agreement 100%, IoU 1.0 on every image |
+| DinoLizer | adapter vs upstream `test.py`: continuous class-2 heatmap | 16 | worst per-image mean \|Δ\| 5.0 × 10⁻⁷, max pixel \|Δ\| 1.1 × 10⁻⁵ |
+| DinoLizer | MPS vs CPU (FP32) | 16 | masks identical (IoU 1.0); heatmap worst mean \|Δ\| 5.6 × 10⁻⁷, max pixel \|Δ\| 1.5 × 10⁻⁵ |
+| DinoLizer | FP16 vs FP32 (MPS) | 16 | worst heatmap mean \|Δ\| 5.6 × 10⁻⁴ (≤ 0.02), min mask IoU 0.997 (≥ 0.98): **passed** |
+
+The differences between our adapter and upstream are at float32 rounding level. FP32 stays the default. FP16 may now be selected for these exact checkpoints (`models/fp16_validation.json`).
+
+**Upstream's continuous heatmap:** `test.py` writes only binary masks. The parity test records the class-2 probability that upstream's own `softmax` call returns just before thresholding (see shims below). It also checks that thresholding this captured heatmap reproduces the written mask exactly.
+
 ## Parity test shims (tests only)
 
 These are in `tests/test_parity_*.py`. They never touch the upstream files.
 
-- **PROBE:** the upstream `EvaluateDataset`, `collate_fn` and `evaluate` are imported and called directly, with a stub `matplotlib` module. `fake_equal_real=False` and `num_workers=0` are set for determinism.
+- **PROBE:** the upstream `EvaluateDataset`, `collate_fn` and `evaluate` are imported and called directly, with a stub `matplotlib` module. `transformers` is imported before the stub, so its own check sees matplotlib as absent. `fake_equal_real=False` and `num_workers=0` are set for determinism.
 - **DinoLizer:** `test.py` runs unchanged as `__main__` in a temporary copy, with three shims:
   - timm `pretrained=False`;
   - `Module.half()` and `Tensor.half()` are no-ops, because FP16 convolutions are unsupported on CPU and upstream ran FP16 on CUDA;
-  - `torch.load(weights_only=True)`.
+  - `torch.load(weights_only=True)`;
+  - `scipy.special.softmax` and `cv2.imwrite` are wrapped, to save the continuous class-2 probability next to each mask that upstream writes.

@@ -1,5 +1,6 @@
 """Weight-gated: PROBE adapter vs unmodified upstream evaluate_dino.py, and MPS vs CPU."""
 import json
+import os
 import subprocess
 from pathlib import Path
 import sys
@@ -12,9 +13,15 @@ from forensics import MODELS_DIR, images, probe
 
 pytestmark = pytest.mark.weights
 
+
+def _thread_env():
+    """Pass a CPU thread limit (OMP_NUM_THREADS) through to the upstream reference run."""
+    return {k: os.environ[k] for k in ("OMP_NUM_THREADS",) if k in os.environ}
+
 UPSTREAM_SCRIPT = r"""
 import json, sys, types
 import torch
+import transformers  # noqa: F401  (imported first: its availability check must see the real, absent matplotlib)
 mpl = types.ModuleType("matplotlib"); plt = types.ModuleType("matplotlib.pyplot"); mpl.pyplot = plt
 sys.modules["matplotlib"] = mpl; sys.modules["matplotlib.pyplot"] = plt   # imported, never used for evaluation
 from forensics import upstream
@@ -58,7 +65,8 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, rec
         [sys.executable, "-c", UPSTREAM_SCRIPT, str(real), str(fake),
          str(MODELS_DIR / probe.CHECKPOINT), str(MODELS_DIR / probe.BACKBONE_DIR)],
         capture_output=True, text=True, cwd=REPO,
-        env={"PYTHONPATH": str(REPO), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PATH": "/usr/bin:/bin"},
+        env={"PYTHONPATH": str(REPO), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PATH": "/usr/bin:/bin",
+             "NO_ALBUMENTATIONS_UPDATE": "1", **_thread_env()},
     )
     assert out.returncode == 0, out.stderr[-2000:]
     upstream_scores = json.loads(out.stdout.split("JSON", 1)[1])

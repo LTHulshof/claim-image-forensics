@@ -1,4 +1,5 @@
 """Weight-gated: DinoLizer adapter vs unmodified upstream test.py (binary masks), and MPS vs CPU."""
+import os
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,11 @@ from forensics import MODELS_DIR, images, upstream
 from forensics import dinolizer as dl
 
 pytestmark = pytest.mark.weights
+
+
+def _thread_env():
+    """Pass a CPU thread limit (OMP_NUM_THREADS) through to the upstream reference run."""
+    return {k: os.environ[k] for k in ("OMP_NUM_THREADS",) if k in os.environ}
 
 # Runs upstream test.py unmodified as __main__, with three documented shims:
 # timm pretrained weights off (no runtime download; the strict checkpoint load
@@ -66,7 +72,7 @@ def test_binary_mask_matches_upstream_on_cpu(weights_ready, no_network, examples
     out = subprocess.run([sys.executable, "-c", SHIM, str(work / "image_examples"), str(ckpt_path)],
                          cwd=work, capture_output=True, text=True,
                          env={"HF_HUB_OFFLINE": "1", "NO_ALBUMENTATIONS_UPDATE": "1", "PATH": "/usr/bin:/bin",
-                              "PYTHONPATH": str(work)})
+                              "PYTHONPATH": str(work), **_thread_env()})
     assert out.returncode == 0, out.stderr[-2000:]
     detector = dl.DinolizerDetector(device="cpu")
     per_image = {}

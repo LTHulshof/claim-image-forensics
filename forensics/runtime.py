@@ -29,7 +29,10 @@ FP16_VALIDATION_FILE = "fp16_validation.json"
 
 def go_offline() -> None:
     """Force offline/no-telemetry settings. Call before importing transformers or timm."""
+    already_offline = all(os.environ.get(k) == v for k, v in OFFLINE_ENV.items())
     os.environ.update(OFFLINE_ENV)
+    if already_offline:
+        return
     for module in ("transformers", "timm", "huggingface_hub"):
         if module in sys.modules:
             log.warning("%s was imported before go_offline(); offline mode set anyway", module)
