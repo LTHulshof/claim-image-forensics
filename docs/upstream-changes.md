@@ -29,7 +29,7 @@ Method preserved, at `evaluate_dino.py` defaults:
 | Patches go through the model in chunks of `probe_patch_batch_size` (default 8), not per DataLoader batch of images | Memory control on large photos; the averaging is unchanged (unit-tested for several batch sizes). |
 | `pad_image(mode='repeat')` re-implemented instead of imported | `inference/util.py` imports `matplotlib` at module level (not a dependency here) and `scipy.ndimage.filters` (deprecated, removed in SciPy 2.0). The parity test runs the upstream functions with a stub `matplotlib` module. |
 | Backbone loaded from `models/dinov2-with-registers-large` (HF revision `e4c89a4`) | Offline; upstream passes a hub ID. |
-| `transformers` 5.27.1 instead of 4.56.0 | Current release on Python 3.11. `dino_classifier` imports and builds unchanged. Output equality is covered by the parity test. |
+| `transformers` pinned to 4.56.0, PROBE's own version (with `huggingface-hub` 0.34.3 and `tokenizers` 0.22.2) | The checkpoint uses transformers 4.x parameter names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed. With 4.56.0 the original keys load with `strict=True`; no keys are renamed. |
 | `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. Upstream relied on the torch default. |
 | FP32 by default; FP16 only after `--validate-fp16` passes | Upstream ran FP32 too. |
 | EXIF orientation applied when decoding | Smartphone photos; this is the only preprocessing added beyond upstream. |
@@ -63,7 +63,8 @@ Method preserved:
 - **PROBE dependencies:** PROBE's `inference/util.py` imports `matplotlib` and deprecated `scipy.ndimage.filters` (see above). `torch.cuda.amp.autocast` is imported but not used in inference.
 
 - **Update check on import:** `albumentations` (imported by DinoLizer's `networks/layers.py` and `wrapper5crops.py`) checks PyPI for a newer version when it is imported. The test socket guard caught this. `NO_ALBUMENTATIONS_UPDATE=1` is set in `runtime.go_offline()` and `run.sh`.
-- **transformers 5 parameter names:** the PROBE checkpoint was saved with transformers 4.x names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed (`q_proj`, `o_proj`). A strict load fails under transformers 5. See README / pending decision.
+- **transformers 5 parameter names:** the PROBE checkpoint was saved with transformers 4.x names (`attention.attention.query`, `attention.output.dense`), which transformers 5 renamed (`q_proj`, `o_proj`), so a strict load fails under transformers 5. Resolved by pinning PROBE's own versions (transformers 4.56.0, huggingface-hub 0.34.3, tokenizers 0.22.2).
+- **No remote code:** upstream calls `AutoModel.from_pretrained` without `trust_remote_code`, so it stays False. In addition, the adapter refuses a backbone `config.json` that declares custom code (`auto_map`).
 
 ## Parity test shims (tests only)
 

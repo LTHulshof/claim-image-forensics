@@ -8,6 +8,7 @@ docs/upstream-changes.md.
 """
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -60,6 +61,17 @@ def aggregate(logits: torch.Tensor) -> tuple[float, float]:
     return mean, 1.0 / (1.0 + math.exp(-mean))
 
 
+def refuse_remote_code(config_path) -> None:
+    """Never execute model code from a config: refuse configs that declare custom code.
+
+    transformers only runs such code with trust_remote_code=True, which upstream
+    never passes; this check makes the guarantee explicit and local.
+    """
+    config = json.loads(open(config_path, encoding="utf-8").read())
+    if "auto_map" in config or config.get("trust_remote_code"):
+        raise checkpoints.IntegrityError(f"{config_path} declares custom model code; refusing to load")
+
+
 class ProbeDetector:
     key = "probe"
     name = "PROBE-DINOv2"
@@ -96,6 +108,7 @@ class ProbeDetector:
             if rel not in manifest:
                 raise checkpoints.IntegrityError(f"{rel} not downloaded; run scripts/setup_models.py")
             checkpoints.verify_file(self.models_dir / rel, manifest[rel])
+        refuse_remote_code(backbone_dir / "config.json")
         upstream.ensure_on_path(upstream.PROBE)
         runtime.go_offline()
         from model.dino_classifier import dino_classifier  # upstream, unmodified

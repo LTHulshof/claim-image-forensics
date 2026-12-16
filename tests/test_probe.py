@@ -102,3 +102,14 @@ def test_state_dict_mismatch_makes_model_unavailable_instead_of_crashing(monkeyp
     detector = probe.ProbeDetector(models_dir=tmp_path)
     assert not detector.available
     assert detector.unavailable_reason == "model failed to load: Error(s) in loading state_dict for dino_classifier:"
+
+
+def test_backbone_config_with_custom_code_is_refused(tmp_path):
+    from forensics.checkpoints import IntegrityError
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"model_type": "dinov2_with_registers", "auto_map": {"AutoModel": "evil.Model"}}')
+    with pytest.raises(IntegrityError, match="custom model code"):
+        probe.refuse_remote_code(cfg)
+    cfg.write_text('{"model_type": "dinov2_with_registers"}')
+    probe.refuse_remote_code(cfg)

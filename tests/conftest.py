@@ -93,3 +93,21 @@ def dataset_tree(tmp_path):
     save("masks/e2.png", small_mask)
     (root / "labels.csv").write_text("filename,manipulation_type\nedited/e1.png,inpaint-added-dent\ne2.png,exaggerated-scratch\n")
     return root
+
+
+@pytest.fixture
+def record():
+    """Store measured differences in models/reports/parity.json (gitignored)."""
+    import json
+
+    from forensics import MODELS_DIR
+
+    path = MODELS_DIR / "reports" / "parity.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(name: str, data: dict) -> None:
+        report = json.loads(path.read_text()) if path.exists() else {}
+        report[name] = data
+        path.write_text(json.dumps(report, indent=2, default=float) + "\n")
+
+    return write

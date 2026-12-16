@@ -1,6 +1,7 @@
 """Weight-gated: PROBE adapter vs unmodified upstream evaluate_dino.py, and MPS vs CPU."""
 import json
 import subprocess
+from pathlib import Path
 import sys
 
 import pytest
@@ -51,7 +52,7 @@ def _adapter_scores(device, paths):
     return {str(p): detector.predict(images.load_image(p.read_bytes())).score for p in paths}
 
 
-def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders):
+def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, record):
     real, fake = folders
     out = subprocess.run(
         [sys.executable, "-c", UPSTREAM_SCRIPT, str(real), str(fake),
@@ -64,13 +65,22 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders):
     paths = [p for folder in folders for p in sorted(folder.iterdir())
              if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
     ours = _adapter_scores("cpu", paths)
+    diffs = {Path(p).name: abs(ours[p] - s) for p, s in upstream_scores.items()}
+    record("probe_vs_upstream_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
+                                     "mean_abs_score_diff": sum(diffs.values()) / len(diffs),
+                                     "per_image": {n: {"upstream": upstream_scores[p], "adapter": ours[p]}
+                                                   for n, p in zip(diffs, upstream_scores)}})
     for path, score in upstream_scores.items():
         assert ours[path] == pytest.approx(score, abs=1e-3), path
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
-def test_mps_matches_cpu(weights_ready, no_network, folders):
-    paths = sorted(p for p in folders[1].iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))[:4]
+def test_mps_matches_cpu(weights_ready, no_network, folders, record):
+    paths = [p for folder in folders for p in sorted(folder.iterdir())
+             if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
     cpu, mps = _adapter_scores("cpu", paths), _adapter_scores("mps", paths)
+    diffs = {Path(p).name: abs(mps[p] - cpu[p]) for p in cpu}
+    record("probe_mps_vs_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
+                                "mean_abs_score_diff": sum(diffs.values()) / len(diffs)})
     for path in cpu:
         assert mps[path] == pytest.approx(cpu[path], abs=0.01), path
