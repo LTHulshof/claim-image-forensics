@@ -1,0 +1,15 @@
+# Copy to permissions.toml (gitignored) and fill in ONLY after permission is confirmed.
+# Both gates are independent. Claude never edits permissions.toml.
+
+[model_licence]
+# Usage permission for the PROBE-DINOv2 and DinoLizer code and weights,
+# confirmed by both author groups.
+confirmed = false
+date = ""        # YYYY-MM-DD
+reference = ""   # e.g. "email from authors, 2027-01-05"
+
+[customer_data]
+# Permission to process customer claim photographs with these models.
+confirmed = false
+date = ""
+reference = ""

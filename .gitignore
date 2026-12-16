@@ -1,0 +1,26 @@
+# Local environment
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Never committed: upstream code (no licence), weights, local permissions, data
+third_party/
+models/
+permissions.toml
+data/
+
+# Images and archives stay outside version control
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.tif
+*.tiff
+*.zip
+*.pth
+*.pt
+*.safetensors
+
+.DS_Store
