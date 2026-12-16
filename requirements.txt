@@ -13,6 +13,7 @@ scipy==1.17.1
 tqdm==4.70.2
 opencv-python-headless==5.1.0.95
 albumentations==2.0.8
+einops==0.8.2
 pyyaml==6.0.5
 scikit-learn==1.9.0
 pytest==9.2.0

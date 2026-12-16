@@ -57,7 +57,7 @@ Method preserved:
 
 ## Compatibility issues found
 
-- **`einops` dependency:** `networks/LORA.py` imports `einops` (upstream `environment.yml` pins 0.8.1), which is not yet in our approved set. Until it is approved, the DinoLizer model cannot be imported, and the detector reports itself unavailable.
+- **`einops` dependency:** `networks/LORA.py` imports `einops` (upstream `environment.yml` pins 0.8.1). We pin `einops==0.8.2` (MIT), approved for this purpose. With it, the upstream model classes import unchanged on Python 3.11.
 - **Deprecated transform:** `utils/normalization.py` uses `torchvision.transforms.v2.ToTensor`, which is deprecated but still present in torchvision 0.29.2. A unit test checks our default transform against it.
 - **Python and CUDA versions:** upstream DinoLizer targets Python 3.9 and CUDA 11.8 (conda). Its model code imports fine on Python 3.11 with timm 1.0.32 (`vit_base_patch14_reg4_dinov2` and `PatchEmbed` are present).
 - **PROBE dependencies:** PROBE's `inference/util.py` imports `matplotlib` and deprecated `scipy.ndimage.filters` (see above). `torch.cuda.amp.autocast` is imported but not used in inference.
