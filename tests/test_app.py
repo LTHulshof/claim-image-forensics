@@ -102,3 +102,21 @@ def test_batch_tab_ten_images_table_csv_and_detail(app):
     assert app.selectbox(key="batch_detail").value == "img0.png"
     app.slider(key="batch_opacity").set_value(20).run()
     assert stubs.PREDICT_CALLS["n"] == 18
+
+
+def test_dataset_tab_refused_while_gate_closed(app, dataset_tree):
+    app.text_input(key="dataset_path").input(str(dataset_tree)).run()
+    app.button(key="dataset_run").click().run()
+    assert not app.exception
+    assert any("permission" in e.value.lower() for e in app.error)
+    assert stubs.PREDICT_CALLS["n"] == 0
+
+
+def test_dataset_tab_public_run_shows_tables(app, dataset_tree, permissions):
+    permissions(licence=True)
+    app.text_input(key="dataset_path").input(str(dataset_tree)).run()
+    app.button(key="dataset_run").click().run()
+    assert not app.exception
+    subheaders = [s.value for s in app.subheader]
+    assert "By category" in subheaders and "Edited images by manipulated area" in subheaders
+    assert stubs.PREDICT_CALLS["n"] == 16

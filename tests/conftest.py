@@ -60,3 +60,38 @@ def weights_ready():
     results = checkpoints.verify_all()
     if not results or any(results.values()):
         pytest.skip("weights missing or failing verification; run scripts/setup_models.py")
+
+
+@pytest.fixture
+def dataset_tree(tmp_path):
+    """Synthetic dataset: dark = genuine, bright/half-bright = AI, masks for edited."""
+    import numpy as np
+    from PIL import Image
+
+    root = tmp_path / "dataset"
+
+    def save(rel, arr):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr).save(path)
+
+    dark = np.full((520, 600, 3), 20, dtype=np.uint8)
+    bright = np.full((520, 600, 3), 235, dtype=np.uint8)
+    half = dark.copy()
+    half[:, :300] = 255
+    mask = np.zeros((520, 600), dtype=np.uint8)
+    mask[:, :300] = 255
+    small_mask = np.zeros((520, 600), dtype=np.uint8)
+    small_mask[:10, :10] = 255
+    save("original/o1.png", dark)
+    save("original/o2.png", dark)
+    save("synthetic/s1.png", bright)
+    save("synthetic/s2.png", bright)
+    save("edited/e1.png", half)
+    save("edited/e2.png", half)
+    save("edited/e3.png", half)
+    save("benign/b1.png", dark)
+    save("masks/e1.png", mask)
+    save("masks/e2.png", small_mask)
+    (root / "labels.csv").write_text("filename,manipulation_type\nedited/e1.png,inpaint-added-dent\ne2.png,exaggerated-scratch\n")
+    return root

@@ -184,13 +184,70 @@ def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None) ->
     show_batch_detail(items)
 
 
+def dataset_tab(factory: Factory, settings: Settings) -> None:
+    from evaluation import metrics
+    from evaluation.dataset import scan
+    from evaluation.run import evaluate, summary_csv
+
+    st.write("Local folder with `original/`, `synthetic/`, `edited/`, `benign/` and optional `masks/` "
+             "and `labels.csv`. Images are read in place; nothing is copied.")
+    path = st.text_input("Dataset folder", key="dataset_path")
+    source = st.radio("Data source", ["public", "customer"], horizontal=True, key="dataset_source",
+                      help="'customer' needs the customer-data permission as well as the model licence.")
+    choice = st.radio("Model", list(CHOICES), horizontal=True, key="dataset_choice", index=2)
+    if not path or not st.button("Evaluate dataset", key="dataset_run", type="primary"):
+        stored = st.session_state.get("dataset")
+        if stored and stored[0] == (path, source, choice):
+            show_dataset(stored[1], stored[2], summary_csv)
+        return
+    try:
+        gates.require_for_source(source)
+        dataset = scan(Path(path))
+    except (gates.GateClosed, FileNotFoundError, ValueError) as exc:
+        st.error(str(exc))
+        return
+    for name in dataset.missing:
+        st.info(f"No `{name}/` folder: skipped.")
+    for note in dataset.notes:
+        st.info(note)
+    if not dataset.entries:
+        st.warning("No JPEG/PNG images found.")
+        return
+    detectors = model_status(factory, settings, CHOICES[choice])
+    if not detectors:
+        return
+    bar = st.progress(0.0, text="Starting…")
+    per_image = evaluate(dataset, detectors, source, settings.image_batch_size,
+                         on_progress=lambda d, t: bar.progress(d / t, f"{d}/{t}"))
+    tables = metrics.summarise(per_image)
+    st.session_state["dataset"] = ((path, source, choice), per_image, tables)
+    show_dataset(per_image, tables, summary_csv)
+
+
+def show_dataset(per_image, tables, summary_csv) -> None:
+    st.write(f"**{len(per_image)}** images evaluated")
+    titles = {"comparisons": "AI vs genuine (AUC, accuracy at 0.5)", "by_category": "By category",
+              "by_manipulation_type": "By manipulation type", "by_area": "Edited images by manipulated area"}
+    for name, table in tables.items():
+        if not table.empty:
+            st.subheader(titles[name])
+            st.dataframe(table, hide_index=True)
+    cols = st.columns(2)
+    cols[0].download_button("Per-image CSV", batch.to_csv(per_image.to_dict("records")),
+                            file_name="dataset_results.csv", mime="text/csv", key="dataset_csv")
+    cols[1].download_button("Summary CSV", summary_csv(tables), file_name="dataset_summary.csv",
+                            mime="text/csv", key="dataset_summary_csv")
+
+
 def render(factory: Factory) -> None:
     st.set_page_config(page_title="Claim image forensics", layout="wide")
     st.title("Claim image forensics")
     st.caption("Local PoC · PROBE-DINOv2 + DinoLizer · all processing on this machine, no uploads stored.")
     settings, save_folder = sidebar()
-    single, multi = st.tabs(["Single image", "Batch"])
+    single, multi, dataset = st.tabs(["Single image", "Batch", "Dataset"])
     with single:
         single_tab(factory, settings, save_folder)
     with multi:
         batch_tab(factory, settings, save_folder)
+    with dataset:
+        dataset_tab(factory, settings)

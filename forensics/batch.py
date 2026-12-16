@@ -36,6 +36,12 @@ class BatchItem:
     preview_heatmap: np.ndarray | None = field(default=None, repr=False)  # display-size, float16
     extra: dict = field(default_factory=dict)                             # e.g. category
 
+    def shrink_arrays(self) -> None:
+        """Release full-resolution heatmap and mask (scores stay)."""
+        if self.dinolizer is not None:
+            self.dinolizer.heatmap = np.empty(0, dtype=np.float32)
+            self.dinolizer.mask = np.empty(0, dtype=np.uint8)
+
     def shrink(self, image: Image.Image) -> None:
         """Keep only display-size copies; drop full-resolution arrays."""
         size = overlay.display_size(image.size)
@@ -43,8 +49,7 @@ class BatchItem:
         if self.dinolizer is not None:
             heat = cv2.resize(self.dinolizer.heatmap, size, interpolation=cv2.INTER_LINEAR)
             self.preview_heatmap = heat.astype(np.float16)
-            self.dinolizer.heatmap = np.empty(0, dtype=np.float32)
-            self.dinolizer.mask = np.empty(0, dtype=np.uint8)
+        self.shrink_arrays()
 
 
 def chunks(seq: list, size: int):
