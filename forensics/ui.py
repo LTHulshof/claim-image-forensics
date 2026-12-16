@@ -5,9 +5,10 @@ import dataclasses
 from pathlib import Path
 from typing import Callable
 
+import pandas as pd
 import streamlit as st
 
-from forensics import gates, overlay, runtime
+from forensics import batch, gates, overlay, runtime
 from forensics.images import UnsupportedImage, load_image
 from forensics.registry import MODEL_KEYS, MODEL_NAMES, Loaded, Settings
 from forensics.results import DinolizerResult, ProbeResult
@@ -126,11 +127,70 @@ def single_tab(factory: Factory, settings: Settings, save_folder: Path | None) -
             show_dinolizer(image, result, "single")
 
 
+def show_batch_detail(items: list[batch.BatchItem]) -> None:
+    viewable = [i for i in items if i.preview is not None]
+    if not viewable:
+        return
+    st.subheader("Detail")
+    name = st.selectbox("Image", [i.filename for i in viewable], key="batch_detail")
+    item = next(i for i in viewable if i.filename == name)
+    cols = st.columns(2)
+    cols[0].image(item.preview, caption=f"{item.filename} · {item.width}×{item.height}", width="stretch")
+    if item.preview_heatmap is not None:
+        heat = item.preview_heatmap.astype("float32")
+        kind = st.radio("Overlay", ["heatmap", "mask"], horizontal=True, key="batch_kind")
+        opacity = st.slider("Opacity (%)", 0, 100, 50, key="batch_opacity")
+        cols[1].image(overlay.overlay(item.preview, heat, (heat > 0.5).astype("uint8"), kind, opacity / 100),
+                      caption="DinoLizer overlay", width="stretch")
+    if item.probe is not None:
+        st.write(f"PROBE score **{item.probe.score:.3f}** ({item.probe.label}) · {run_info(item.probe)}")
+    if item.dinolizer is not None:
+        st.write(f"DinoLizer max {item.dinolizer.max_score:.3f} · area {item.dinolizer.area_pct:.1f}% · "
+                 f"{run_info(item.dinolizer)}")
+
+
+def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None) -> None:
+    uploads = st.file_uploader("Photos (JPEG or PNG)", type=["jpg", "jpeg", "png"],
+                               accept_multiple_files=True, key="batch_upload")
+    choice = st.radio("Model", list(CHOICES), horizontal=True, key="batch_choice", index=2)
+    st.caption(f"Images are processed in chunks of {settings.image_batch_size} (sidebar).")
+    if not uploads:
+        return
+    run_key = (tuple(u.file_id for u in uploads), choice, dataclasses.astuple(settings))
+    if st.button(f"Run batch ({len(uploads)} images)", key="batch_run", type="primary"):
+        detectors = model_status(factory, settings, CHOICES[choice])
+        if detectors:
+            bar = st.progress(0.0, text="Starting…")
+            items = batch.process([(u.name, u.getvalue()) for u in uploads], detectors,
+                                  settings.image_batch_size,
+                                  on_progress=lambda done, total: bar.progress(done / total, f"{done}/{total}"))
+            if save_folder is not None:
+                for item in items:
+                    if item.preview_heatmap is not None:
+                        save_folder.mkdir(parents=True, exist_ok=True)
+                        overlay.heatmap_png(item.preview_heatmap.astype("float32")).save(
+                            save_folder / f"{Path(item.filename).stem}_dinolizer_heatmap.png")
+            st.session_state["batch"] = (run_key, items)
+    stored = st.session_state.get("batch")
+    if not stored or stored[0] != run_key:
+        return
+    items = stored[1]
+    rows = [batch.row(i) for i in items]
+    failed = sum(1 for r in rows if r["error"])
+    st.write(f"**{len(rows)}** images processed" + (f", **{failed}** with errors" if failed else ""))
+    st.dataframe(pd.DataFrame(rows).replace("", None), hide_index=True)
+    st.download_button("Download CSV", batch.to_csv(rows), file_name="forensics_results.csv",
+                       mime="text/csv", key="batch_csv")
+    show_batch_detail(items)
+
+
 def render(factory: Factory) -> None:
     st.set_page_config(page_title="Claim image forensics", layout="wide")
     st.title("Claim image forensics")
     st.caption("Local PoC · PROBE-DINOv2 + DinoLizer · all processing on this machine, no uploads stored.")
     settings, save_folder = sidebar()
-    (single,) = st.tabs(["Single image"])
+    single, multi = st.tabs(["Single image", "Batch"])
     with single:
         single_tab(factory, settings, save_folder)
+    with multi:
+        batch_tab(factory, settings, save_folder)

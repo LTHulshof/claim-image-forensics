@@ -86,3 +86,19 @@ def test_corrupt_upload_shows_error(app):
     app.run()
     assert not app.exception
     assert any("cannot decode" in e.value for e in app.error)
+
+
+def test_batch_tab_ten_images_table_csv_and_detail(app):
+    files = [(f"img{i}.png", _png(seed=i), "image/png") for i in range(9)] + [("bad.png", b"garbage", "image/png")]
+    app.file_uploader(key="batch_upload").set_value(files)
+    app.run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    df = app.dataframe[0].value
+    assert len(df) == 10
+    assert df.iloc[9]["error"].startswith("cannot decode")
+    assert stubs.PREDICT_CALLS["n"] == 18  # 9 decodable images x 2 models
+    assert app.selectbox(key="batch_detail").value == "img0.png"
+    app.slider(key="batch_opacity").set_value(20).run()
+    assert stubs.PREDICT_CALLS["n"] == 18
