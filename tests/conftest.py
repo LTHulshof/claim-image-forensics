@@ -23,3 +23,22 @@ def permissions(tmp_path, monkeypatch):
     monkeypatch.setenv("FORENSICS_PERMISSIONS", str(path))
     write()
     return write
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Fail any outbound connection to a non-loopback address."""
+    import socket
+
+    real_connect = socket.socket.connect
+    attempts = []
+
+    def guarded(self, address):
+        host = address[0] if isinstance(address, tuple) else address
+        if isinstance(host, str) and host not in ("127.0.0.1", "::1", "localhost") and not host.startswith("/"):
+            attempts.append(address)
+            raise ConnectionRefusedError(f"outbound connection blocked in tests: {address}")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
+    return attempts

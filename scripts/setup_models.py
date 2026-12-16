@@ -31,21 +31,7 @@ from forensics.checkpoints import (  # noqa: E402
     verify_file,
 )
 from forensics.gates import MODEL_LICENCE, GateClosed, require  # noqa: E402
-
-
-@dataclass(frozen=True)
-class Upstream:
-    name: str
-    url: str
-    commit: str
-
-
-UPSTREAMS = (
-    Upstream("PROBE-AIGI-Detection", "https://github.com/Amamiya-C/PROBE-AIGI-Detection.git",
-             "b415faeb5c985e92ab182445c429de8cb53f068f"),
-    Upstream("dinolizer", "https://github.com/anonyme610/dinolizer.git",
-             "3241ce530a685e6e0560db4e0d8aaa9f28de6fc6"),
-)
+from forensics.upstream import UPSTREAMS, Upstream  # noqa: E402
 
 
 @dataclass(frozen=True)
