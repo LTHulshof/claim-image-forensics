@@ -56,6 +56,23 @@ Method preserved:
 | Checkpoint loaded with `torch.load(weights_only=True)` after a SHA-256 check | Safe loading. **Allowlist: none needed**: the downloaded checkpoint loads with `weights_only=True` as is. |
 | Weights stored as `models/dinolizer/dinolizer.ckpt`; `norm_type` read from the pinned upstream `weights/BFREE_dino2reg4/config.yaml` | The Nextcloud share serves one torch checkpoint, not an archive. Upstream `test.py` likewise takes the checkpoint from `--weights` and uses the config only for `norm_type` (`resnet`). |
 
+**"Upscaled to at least 1016 × 1016" vs the code.** The method has been described to us as "small images are upscaled to at least 1016 × 1016". That wording has not been checked against the paper text. The published `test.py` does something narrower:
+- It resizes only when one side is under 504 px.
+- It then scales to an area of about 1016², keeping the aspect ratio, with a minimum side of 504.
+- Images with both sides ≥ 504 are processed at their own resolution. A 640 × 512 photo gets 6 windows.
+
+We follow the code, because the published weights and the reported results come from it.
+
+**Post-processing and display only (dinolizer-display).** These steps all happen after `predict_processed` and `to_original_size`, which are unchanged:
+- the highest local AI probability, the secondary metrics and the regions are computed from the full-resolution heatmap and mask in `result_from_heatmap`;
+- display uses max pooling, probability-dependent overlay opacity, mask outlines and region crops.
+
+None of these feed back into the heatmap, the mask, the CSV scores or the evaluation. Upstream defines no image-level score; ours is reported in addition to its output.
+
+Verified after the change:
+- **Upstream parity:** the parity test still gives mask IoU 1.0.
+- **Bit-identical probability maps:** the full-resolution maps of the 16 upstream examples equal, bit for bit, those recorded before the change (CPU, FP32, `OMP_NUM_THREADS=4`; `scripts/record_dinolizer_baseline.py`, `tests/test_baseline_dinolizer.py`).
+
 ## Compatibility issues found
 
 - **`einops` dependency:** `networks/LORA.py` imports `einops` (upstream `environment.yml` pins 0.8.1). We pin `einops==0.8.2` (MIT), approved for this purpose. With it, the upstream model classes import unchanged on Python 3.11.

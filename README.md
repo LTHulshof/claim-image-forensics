@@ -55,9 +55,9 @@ Then open http://localhost:8501. The app listens on 127.0.0.1 only. `run.sh` nev
 - **Single image:** upload a JPEG or PNG and choose PROBE, DinoLizer or both (they run one after the other). You see:
   - the photo;
   - the PROBE score, P(AI-generated), with a label at threshold 0.5;
-  - the DinoLizer overlay, as a heatmap or a mask, with an opacity slider;
+  - the DinoLizer result: headline score, secondary metrics, overlay (heatmap or mask, with an opacity slider) and zoomed regions; see [Reading the DinoLizer output](#reading-the-dinolizer-output);
   - per model: inference time, device, precision and peak memory.
-- **Batch:** upload several images. They are processed in chunks of the *image batch size* (default 4). The results table can be downloaded as CSV. A failing image gets an `error` value and doesn't stop the batch.
+- **Batch:** upload several images. They are processed in chunks of the *image batch size* (default 4). The results table can be downloaded as CSV. A failing image gets an `error` value and doesn't stop the batch. The detail view shows the same DinoLizer result as a single image.
 - **Dataset:** evaluate a local folder (see below), with summary tables and CSV export.
 
 The sidebar holds:
@@ -68,7 +68,42 @@ The sidebar holds:
 - **Permission status** for both gates.
 - **Save heatmaps to disk:** off by default. Photos themselves are never saved.
 
-CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype`.
+CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype, dinolizer_regions, dinolizer_largest_region_pct, dinolizer_area_pct_090, dinolizer_top01pct_mean`.
+- `dinolizer_max` is the highest local AI probability.
+- `dinolizer_mean` is kept for completeness; it is not a detection score.
+- All `*_pct` columns are percentages of the image's pixels.
+
+## Reading the DinoLizer output
+
+DinoLizer gives every pixel a probability that it was **edited** by AI. That covers an edited part of a real photo; a fully generated image is PROBE's task. The app is built to catch even one small edited area, such as an added scratch, dent or crack. All numbers are computed from the probability map at the photo's **full resolution**, before anything is shrunk for display.
+
+**Headline score:**
+- **Highest local AI probability** is the highest pixel probability in the image (`dinolizer_max`).
+- It shows *where to look*, not proof: a single false-positive pixel can give a high value.
+- Always check the regions and the other metrics.
+
+**Secondary metrics:**
+
+| Metric | Meaning |
+|---|---|
+| Regions | Number of separate areas with probability > 0.5 (8-connected). Every area counts, however small. |
+| Largest region | Size of the largest such area, as % of the image. |
+| Area > 0.5 | % of pixels above 0.5, upstream's mask threshold. |
+| Area > 0.9 | % of pixels above 0.9. |
+| Top-0.1% mean | Mean probability of the 0.1% highest pixels (at least 1 pixel). A secondary diagnostic: a high value with a tiny area means a small but confident spot. |
+
+The mean probability over the whole image is not shown. A small edit barely changes it, so it would hide exactly the manipulations this app looks for.
+
+**Overlay:**
+- *Heatmap:* colour strength follows the probability. Pixels near 0 show the photo unchanged, and the slider sets the strength at probability 1.
+- *Mask:* areas above 0.5 are tinted at the slider opacity and get a fully opaque outline, so even tiny areas stand out. At 0% opacity you see the plain photo.
+- When a large photo is shrunk for display, each screen pixel shows the **highest** value it covers. Thin and single-pixel detections therefore never disappear.
+
+**Regions:**
+- Each region gets a zoomed crop: the photo next to the highlighted version, with its peak probability and size.
+- Sorting is by **peak probability** by default, or by **area**. At most 6 crops are shown, and the region with the highest peak is always among them.
+- *All regions* lists every region.
+- Changing the sort, overlay or opacity never reruns the model.
 
 ## Dataset evaluation
 
@@ -140,6 +175,13 @@ The benchmark prints load time and memory, per-image time, peak memory, and the 
 
 The `weights` suite checks the adapters against the unmodified upstream code: PROBE scores within 1e-3, and DinoLizer binary masks with IoU ≥ 0.99. It also checks MPS against CPU. All of it runs with outbound network connections blocked.
 
+Before changing DinoLizer post-processing, record its probability maps as a baseline, then check that they stay bit-identical. Use the same thread count both times:
+
+```bash
+OMP_NUM_THREADS=4 .venv/bin/python scripts/record_dinolizer_baseline.py   # on the code before the change
+OMP_NUM_THREADS=4 .venv/bin/python -m pytest -m weights tests/test_baseline_dinolizer.py
+```
+
 ## How the upstream models are used
 
 The upstream code is not copied or modified. The adapters in `forensics/` import the upstream model classes from `third_party/`. They re-implement only the per-image inference path, keeping the original methods. Every deviation (device, precision, batching, offline loading) and every compatibility issue is listed in [docs/upstream-changes.md](docs/upstream-changes.md).
@@ -151,7 +193,7 @@ app.py                     Streamlit entry point
 install.sh / run.sh        one-time install / offline start
 forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
 evaluation/                dataset scan, metrics, CLI
-scripts/                   setup_models.py, fetch_validation_images.py
+scripts/                   setup_models.py, fetch_validation_images.py, record_dinolizer_baseline.py
 tests/                     unit tests and weight-gated parity tests
 docs/upstream-changes.md   deviations, compatibility notes, licensing status
 ```
