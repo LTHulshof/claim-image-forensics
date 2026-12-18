@@ -6,11 +6,10 @@ import io
 from dataclasses import dataclass, field
 from typing import Callable
 
-import cv2
 import numpy as np
 from PIL import Image
 
-from forensics import overlay
+from forensics import overlay, regions
 from forensics.images import UnsupportedImage, load_image
 from forensics.results import DinolizerResult, ProbeResult
 
@@ -21,6 +20,8 @@ CSV_COLUMNS = [
     "device", "error",
     # appended after the spec's R8 columns (plan adjustment: memory and precision)
     "probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
+    # appended for full-resolution DinoLizer region metrics (dinolizer-display)
+    "dinolizer_regions", "dinolizer_largest_region_pct", "dinolizer_area_pct_090", "dinolizer_top01pct_mean",
 ]
 
 
@@ -33,7 +34,9 @@ class BatchItem:
     dinolizer: DinolizerResult | None = None
     errors: list[str] = field(default_factory=list)
     preview: Image.Image | None = field(default=None, repr=False)        # display-size photo
-    preview_heatmap: np.ndarray | None = field(default=None, repr=False)  # display-size, float16
+    preview_heatmap: np.ndarray | None = field(default=None, repr=False)  # display-size max-pool, float16
+    preview_mask: np.ndarray | None = field(default=None, repr=False)     # display-size max-pool of full mask
+    preview_crops: dict = field(default_factory=dict, repr=False)         # Region -> regions.Crop (both orders)
     extra: dict = field(default_factory=dict)                             # e.g. category
 
     def shrink_arrays(self) -> None:
@@ -43,12 +46,19 @@ class BatchItem:
             self.dinolizer.mask = np.empty(0, dtype=np.uint8)
 
     def shrink(self, image: Image.Image) -> None:
-        """Keep only display-size copies; drop full-resolution arrays."""
+        """Keep only display-size copies and region crops; drop full-resolution arrays.
+
+        Previews are max-pooled from the full-resolution heatmap and mask, and
+        crops are cut for both sort orders before the arrays are released.
+        Scores and metrics are not touched.
+        """
         size = overlay.display_size(image.size)
         self.preview = image.resize(size, Image.BILINEAR)
-        if self.dinolizer is not None:
-            heat = cv2.resize(self.dinolizer.heatmap, size, interpolation=cv2.INTER_LINEAR)
-            self.preview_heatmap = heat.astype(np.float16)
+        d = self.dinolizer
+        if d is not None and d.heatmap.size:
+            self.preview_heatmap = overlay.downscale_max(d.heatmap, size).astype(np.float16)
+            self.preview_mask = overlay.downscale_max(d.mask, size).astype(np.uint8)
+            self.preview_crops = regions.crops_for_both_orders(image, d.heatmap, d.mask, d.regions)
         self.shrink_arrays()
 
 
@@ -111,6 +121,10 @@ def row(item: BatchItem) -> dict:
         "probe_peak_mem_mb": _round(p and p.run.peak_mem_mb, 1),
         "dinolizer_peak_mem_mb": _round(d and d.run.peak_mem_mb, 1),
         "dtype": ";".join(sorted({r.dtype for r in runs})),
+        "dinolizer_regions": d.n_regions if d else "",
+        "dinolizer_largest_region_pct": _round(d and d.largest_region_pct, 6),
+        "dinolizer_area_pct_090": _round(d and d.area_pct_090, 6),
+        "dinolizer_top01pct_mean": _round(d and d.top01pct_mean),
         **item.extra,
     }
 

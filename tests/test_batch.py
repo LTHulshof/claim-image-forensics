@@ -1,10 +1,14 @@
 import csv
 import io
 
+import cv2
+import numpy as np
 import pytest
+from PIL import Image
 
 import stubs
-from forensics import batch
+from forensics import batch, overlay
+from forensics.images import load_image
 
 
 def _png(seed=0, **kw):
@@ -87,3 +91,94 @@ def test_full_resolution_arrays_dropped_after_shrink():
 def test_invalid_batch_size():
     with pytest.raises(ValueError):
         batch.process([], {}, 0)
+
+
+# --- full-resolution previews, crops and region columns (dinolizer-display) --
+
+class FixedHeatmap:
+    """Detector stub returning a given full-resolution heatmap via the real result builder."""
+    key, name, available = "dinolizer", "DinoLizer", True
+
+    def __init__(self, heatmap):
+        self.heatmap = heatmap
+
+    def predict(self, image):
+        from forensics.dinolizer import result_from_heatmap
+        from forensics.results import RunInfo
+
+        return result_from_heatmap(self.heatmap.copy(), 1, RunInfo(0.1, "cpu", "fp32", 1.0, "test"))
+
+
+def _thin_and_sharp():
+    heat = np.full((3000, 4000), 0.02, dtype=np.float32)
+    for i in range(7):  # larger, weaker regions
+        heat[100 + i * 400: 300 + i * 400, 200:800] = 0.6
+    heat[1501, 2000:2600] = 0.97     # 1-px-high scratch
+    heat[2500:2503, 3500:3503] = 0.99  # tiny, sharpest
+    return heat
+
+
+def _png_size(w, h):
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (80, 80, 80)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_thin_region_survives_in_preview_mask_from_full_resolution():
+    heat = _thin_and_sharp()
+    (item,) = batch.process([("big.png", _png_size(4000, 3000))], {"dinolizer": FixedHeatmap(heat)}, 1)
+    h, w = item.preview_mask.shape
+    assert (w, h) == overlay.display_size((4000, 3000))
+    row = 1501 * h // 3000
+    assert item.preview_mask[row - 1: row + 2, 2000 * w // 4000: 2600 * w // 4000].any(axis=0).all()
+    old_style = cv2.resize(heat, (w, h), interpolation=cv2.INTER_LINEAR) > 0.5  # what the old preview did
+    assert item.preview_mask.sum() > old_style.sum()
+    assert float(item.preview_heatmap.max()) == pytest.approx(0.99, abs=1e-3)
+
+
+def test_crops_for_both_orders_kept_after_arrays_released():
+    from forensics import regions
+
+    (item,) = batch.process([("big.png", _png_size(4000, 3000))], {"dinolizer": FixedHeatmap(_thin_and_sharp())}, 1)
+    d = item.dinolizer
+    assert d.heatmap.size == 0 and d.mask.size == 0 and d.n_regions == 9
+    for by in regions.SORT_KEYS:
+        selection = regions.crop_selection(d.regions, by)
+        assert all(r in item.preview_crops for r in selection)
+    sharp = max(d.regions, key=lambda r: r.peak)
+    assert sharp in regions.crop_selection(d.regions, "area")
+    assert item.preview_crops[sharp].render("heatmap", 0.5).size[0] > 0
+
+
+def test_metrics_and_row_identical_before_and_after_preview():
+    image = Image.open(io.BytesIO(_png_size(4000, 3000))).convert("RGB")
+    item = batch.BatchItem("big.png", 4000, 3000, dinolizer=FixedHeatmap(_thin_and_sharp()).predict(image))
+    before = batch.row(item)
+    metrics = {k: getattr(item.dinolizer, k) for k in
+               ("max_score", "mean_score", "area_pct", "area_pct_090", "top01pct_mean", "regions")}
+    item.shrink(image)
+    assert batch.row(item) == before
+    assert {k: getattr(item.dinolizer, k) for k in metrics} == metrics
+
+
+def test_single_batch_and_csv_values_agree():
+    data = _png(bright_left=True)
+    single = stubs.dinolizer_stub().predict(load_image(data))
+    (item,) = batch.process([("a.png", data)], {"dinolizer": stubs.dinolizer_stub()}, 1)
+    (r,) = list(csv.DictReader(io.StringIO(batch.to_csv([batch.row(item)]).decode())))
+    expected = {
+        "dinolizer_max": round(single.max_score, 4), "dinolizer_mean": round(single.mean_score, 4),
+        "dinolizer_area_pct": round(single.area_pct, 2), "dinolizer_regions": single.n_regions,
+        "dinolizer_largest_region_pct": round(single.largest_region_pct, 6),
+        "dinolizer_area_pct_090": round(single.area_pct_090, 6),
+        "dinolizer_top01pct_mean": round(single.top01pct_mean, 4),
+    }
+    for column, value in expected.items():
+        assert float(r[column]) == pytest.approx(value, abs=1e-12), column
+    assert item.dinolizer.regions == single.regions and item.dinolizer.max_score == single.max_score
+
+
+def test_csv_appends_region_columns_after_existing_ones():
+    assert batch.CSV_COLUMNS[-7:] == ["probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
+                                      "dinolizer_regions", "dinolizer_largest_region_pct",
+                                      "dinolizer_area_pct_090", "dinolizer_top01pct_mean"]

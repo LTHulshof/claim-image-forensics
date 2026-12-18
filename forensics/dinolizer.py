@@ -98,6 +98,16 @@ def to_original_size(heatmap: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return np.clip(np.asarray(resized, dtype=np.float32), 0.0, 1.0)
 
 
+def result_from_heatmap(heatmap: np.ndarray, n_windows: int, run: RunInfo | None) -> DinolizerResult:
+    """Upstream mask (> 0.5) plus post-processing only: metrics and regions from the
+    full-resolution heatmap and mask, which are returned unchanged."""
+    mask = (heatmap > THRESHOLD).astype(np.uint8)
+    return DinolizerResult(
+        heatmap=heatmap, mask=mask, mean_score=float(heatmap.mean()), n_windows=n_windows, run=run,
+        regions=regions.find_regions(mask, heatmap), **regions.detection_metrics(heatmap, mask),
+    )
+
+
 class DinolizerDetector:
     key = "dinolizer"
     name = "DinoLizer"
@@ -193,11 +203,6 @@ class DinolizerDetector:
         with runtime.MemoryProbe(self.device) as mem, runtime.Timer() as timer:
             processed, n_windows = self.predict_processed(image)
             runtime.sync(self.device)
-        heatmap = to_original_size(processed, image.size)
-        mask = (heatmap > THRESHOLD).astype(np.uint8)
-        # Post-processing only: metrics and regions from the full-resolution arrays.
-        return DinolizerResult(
-            heatmap=heatmap, mask=mask, mean_score=float(heatmap.mean()), n_windows=n_windows,
-            run=RunInfo(timer.seconds, self.device, self.dtype.name, mem.peak_mb, mem.source),
-            regions=regions.find_regions(mask, heatmap), **regions.detection_metrics(heatmap, mask),
-        )
+        return result_from_heatmap(
+            to_original_size(processed, image.size), n_windows,
+            RunInfo(timer.seconds, self.device, self.dtype.name, mem.peak_mb, mem.source))
