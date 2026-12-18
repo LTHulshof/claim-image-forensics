@@ -8,10 +8,10 @@ from typing import Callable
 import pandas as pd
 import streamlit as st
 
-from forensics import batch, gates, overlay, runtime
+from forensics import batch, gates, overlay, regions, runtime
 from forensics.images import UnsupportedImage, load_image
 from forensics.registry import MODEL_KEYS, MODEL_NAMES, Loaded, Settings
-from forensics.results import DinolizerResult, ProbeResult
+from forensics.results import DinolizerResult, ProbeResult, Region
 
 Factory = Callable[[str, Settings], Loaded]
 CHOICES = {"PROBE-DINOv2": ("probe",), "DinoLizer": ("dinolizer",), "Both (sequential)": MODEL_KEYS}
@@ -91,17 +91,70 @@ def show_probe(result: ProbeResult) -> None:
     st.caption(run_info(result))
 
 
+def pct(value: float) -> str:
+    """Percentage that stays readable for very small regions."""
+    if value == 0:
+        return "0%"
+    return f"{value:.2g}%" if value < 0.01 else f"{value:.2f}%"
+
+
+def show_dinolizer_metrics(result: DinolizerResult) -> None:
+    """Scores from the full-resolution heatmap and mask (never from display copies)."""
+    st.metric("Highest local AI probability", f"{result.max_score:.3f}",
+              help="Maximum of the full-resolution DinoLizer probability map.")
+    st.caption("An indicator for further investigation, not proof: a single false-positive pixel can "
+               "produce a high value. Check the regions below.")
+    cols = st.columns(5)
+    cols[0].metric("Regions", f"{result.n_regions}", help="Separate areas with probability > 0.5 (8-connected).")
+    cols[1].metric("Largest region", pct(result.largest_region_pct), help="Share of the image.")
+    cols[2].metric("Area > 0.5", pct(result.area_pct), help="Share of pixels above the upstream threshold.")
+    cols[3].metric("Area > 0.9", pct(result.area_pct_090), help="Share of pixels above 0.9.")
+    cols[4].metric("Top-0.1% mean", f"{result.top01pct_mean:.3f}",
+                   help="Mean probability of the 0.1% highest pixels (secondary diagnostic).")
+
+
+SORT_LABELS = {"Peak probability": "peak", "Area": "area"}
+
+
+def show_regions(found: list[Region], crop_lookup: Callable[[list[Region]], dict],
+                 kind: str, opacity: float, key: str) -> None:
+    """Zoomed crops (highest-peak region always included) and a table of every region."""
+    st.subheader("Regions")
+    if not found:
+        st.caption("No region with probability > 0.5.")
+        return
+    by = SORT_LABELS[st.radio("Sort regions by", list(SORT_LABELS), horizontal=True, key=f"{key}_sort")]
+    selection = regions.crop_selection(found, by)
+    crops = crop_lookup(selection)
+    for rank, region in enumerate(selection, 1):
+        crop = crops[region]
+        cols = st.columns(2)
+        cols[0].image(crop.image, caption=f"#{rank} original · {crop.caption}", width="stretch")
+        cols[1].image(crop.render(kind, opacity), caption=f"#{rank} highlighted · {crop.caption}", width="stretch")
+    with st.expander(f"All {len(found)} regions"):
+        st.dataframe(pd.DataFrame(regions.region_table(found, by)), hide_index=True, key=f"{key}_regions")
+
+
+def show_dinolizer_view(base, heatmap, mask, result: DinolizerResult,
+                        crop_lookup: Callable[[list[Region]], dict], key: str) -> None:
+    """The same DinoLizer view for single images and batch items."""
+    show_dinolizer_metrics(result)
+    kind = st.radio("Overlay", ["heatmap", "mask"], horizontal=True, key=f"{key}_kind",
+                    help="Heatmap = class-2 probability, more opaque where higher; "
+                         "mask = probability > 0.5 (upstream output), outlined.")
+    opacity = st.slider("Opacity (%)", 0, 100, 50, key=f"{key}_opacity") / 100
+    st.image(overlay.overlay(base, heatmap, mask, kind, opacity), width="stretch")
+    st.caption(f"{result.n_windows} windows · {run_info(result)}")
+    show_regions(result.regions, crop_lookup, kind, opacity, key)
+
+
 def show_dinolizer(image, result: DinolizerResult, key: str) -> None:
     st.subheader("DinoLizer: manipulation localisation")
-    kind = st.radio("Overlay", ["heatmap", "mask"], horizontal=True, key=f"{key}_kind",
-                    help="Heatmap = class-2 probability; mask = probability > 0.5 (upstream output).")
-    opacity = st.slider("Opacity (%)", 0, 100, 50, key=f"{key}_opacity")
-    st.image(overlay.overlay(image, result.heatmap, result.mask, kind, opacity / 100), width="stretch")
-    cols = st.columns(3)
-    cols[0].metric("Max", f"{result.max_score:.3f}")
-    cols[1].metric("Mean", f"{result.mean_score:.3f}")
-    cols[2].metric("Area > 0.5", f"{result.area_pct:.1f}%")
-    st.caption(f"{result.n_windows} windows · {run_info(result)}")
+
+    def crop_lookup(selection):
+        return {c.region: c for c in regions.make_crops(image, result.heatmap, result.mask, selection)}
+
+    show_dinolizer_view(image, result.heatmap, result.mask, result, crop_lookup, key)
 
 
 def allowed(source: str) -> bool:
@@ -149,19 +202,13 @@ def show_batch_detail(items: list[batch.BatchItem]) -> None:
     st.subheader("Detail")
     name = st.selectbox("Image", [i.filename for i in viewable], key="batch_detail")
     item = next(i for i in viewable if i.filename == name)
-    cols = st.columns(2)
-    cols[0].image(item.preview, caption=f"{item.filename} · {item.width}×{item.height}", width="stretch")
-    if item.preview_heatmap is not None:
-        heat = item.preview_heatmap.astype("float32")
-        kind = st.radio("Overlay", ["heatmap", "mask"], horizontal=True, key="batch_kind")
-        opacity = st.slider("Opacity (%)", 0, 100, 50, key="batch_opacity")
-        cols[1].image(overlay.overlay(item.preview, heat, (heat > 0.5).astype("uint8"), kind, opacity / 100),
-                      caption="DinoLizer overlay", width="stretch")
+    st.image(item.preview, caption=f"{item.filename} · {item.width}×{item.height}", width="stretch")
     if item.probe is not None:
         st.write(f"PROBE score **{item.probe.score:.3f}** ({item.probe.label}) · {run_info(item.probe)}")
-    if item.dinolizer is not None:
-        st.write(f"DinoLizer max {item.dinolizer.max_score:.3f} · area {item.dinolizer.area_pct:.1f}% · "
-                 f"{run_info(item.dinolizer)}")
+    if item.dinolizer is not None and item.preview_heatmap is not None:
+        st.subheader("DinoLizer: manipulation localisation")
+        show_dinolizer_view(item.preview, item.preview_heatmap.astype("float32"), item.preview_mask,
+                            item.dinolizer, lambda selection: item.preview_crops, "batch")
 
 
 def batch_tab(factory: Factory, settings: Settings, save_folder: Path | None, source: str) -> None:

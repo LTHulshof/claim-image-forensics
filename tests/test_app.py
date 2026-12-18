@@ -54,7 +54,7 @@ def test_both_models_render_score_overlay_and_run_info(app):
     _upload_and_run(app)
     assert not app.exception
     labels = [m.label for m in app.metric]
-    assert "P(AI-generated)" in labels and "Area > 0.5" in labels
+    assert "P(AI-generated)" in labels and "Highest local AI probability" in labels
     assert app.slider(key="single_opacity").value == 50
     captions = " ".join(c.value for c in app.caption)
     assert "cpu" in captions and "fp32" in captions and "peak" in captions
@@ -127,3 +127,56 @@ def test_dataset_tab_public_run_shows_tables(app, dataset_tree, permissions):
     subheaders = [s.value for s in app.subheader]
     assert "By category" in subheaders and "Edited images by manipulated area" in subheaders
     assert stubs.PREDICT_CALLS["n"] == 16
+
+
+DINOLIZER_METRICS = ["Highest local AI probability", "Regions", "Largest region", "Area > 0.5", "Area > 0.9",
+                     "Top-0.1% mean"]
+
+
+def _image_captions(at):
+    return [img.proto.imgs[0].caption for img in at.get("image")]
+
+
+def test_single_view_shows_full_resolution_metrics_regions_and_crops(app):
+    _upload_and_run(app, "DinoLizer")
+    assert not app.exception
+    labels = [m.label for m in app.metric]
+    assert labels == DINOLIZER_METRICS and "Mean" not in labels and "Max" not in labels
+    assert "not proof" in " ".join(c.value for c in app.caption)
+    assert app.radio(key="single_sort").value == "Peak probability"
+    captions = _image_captions(app)
+    assert any(c.startswith("#1 original · peak ") for c in captions)
+    assert any(c.startswith("#1 highlighted · peak ") for c in captions)
+    assert app.metric[1].value == "1"
+    assert len(app.dataframe[0].value) == 1  # every region in the table
+
+
+def test_region_sort_and_overlay_changes_do_not_rerun_inference(app):
+    _upload_and_run(app, "DinoLizer")
+    app.radio(key="single_sort").set_value("Area").run()
+    app.radio(key="single_kind").set_value("mask").run()
+    app.slider(key="single_opacity").set_value(10).run()
+    assert not app.exception
+    assert stubs.PREDICT_CALLS["n"] == 1
+    assert any(c.startswith("#1 highlighted") for c in _image_captions(app))
+
+
+def test_batch_detail_matches_single_view(app):
+    app.file_uploader(key="batch_upload").set_value([("car.png", _png(bright_left=True), "image/png")])
+    app.run()
+    app.radio(key="batch_choice").set_value("DinoLizer").run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    assert [m.label for m in app.metric] == DINOLIZER_METRICS
+    batch_values = [m.value for m in app.metric]
+    df = app.dataframe[0].value
+    assert df.iloc[0]["dinolizer_regions"] == 1 and "dinolizer_top01pct_mean" in df.columns
+    app.radio(key="batch_sort").set_value("Area").run()
+    app.radio(key="batch_kind").set_value("mask").run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+    assert any(c.startswith("#1 highlighted · peak ") for c in _image_captions(app))
+
+    _upload_and_run(app, "DinoLizer")  # same image in the single view (rendered before the batch tab)
+    values = [m.value for m in app.metric]
+    assert values[:6] == values[6:] == batch_values
