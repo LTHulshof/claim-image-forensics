@@ -20,7 +20,7 @@ import torch.nn as nn
 from PIL import Image
 from scipy.special import softmax
 
-from forensics import MODELS_DIR, checkpoints, runtime, upstream
+from forensics import MODELS_DIR, checkpoints, regions, runtime, upstream
 from forensics.results import THRESHOLD, DinolizerResult, RunInfo
 
 WINDOW = 504
@@ -195,9 +195,9 @@ class DinolizerDetector:
             runtime.sync(self.device)
         heatmap = to_original_size(processed, image.size)
         mask = (heatmap > THRESHOLD).astype(np.uint8)
+        # Post-processing only: metrics and regions from the full-resolution arrays.
         return DinolizerResult(
-            heatmap=heatmap, mask=mask,
-            max_score=float(heatmap.max()), mean_score=float(heatmap.mean()),
-            area_pct=float(mask.mean() * 100.0), n_windows=n_windows,
+            heatmap=heatmap, mask=mask, mean_score=float(heatmap.mean()), n_windows=n_windows,
             run=RunInfo(timer.seconds, self.device, self.dtype.name, mem.peak_mb, mem.source),
+            regions=regions.find_regions(mask, heatmap), **regions.detection_metrics(heatmap, mask),
         )

@@ -103,6 +103,23 @@ def test_heatmap_localises_and_mask_thresholds():
     assert result.max_score <= 1 and result.n_windows == len(dl.window_coords(1000, 750))
 
 
+def test_result_carries_full_resolution_metrics_and_regions():
+    from forensics import regions
+
+    det = dl.DinolizerDetector(model=BrightRegionModel())
+    img = _half_bright(1000, 750)
+    result = det.predict(img)
+    processed, _ = det.predict_processed(img)
+    assert np.array_equal(result.heatmap, dl.to_original_size(processed, img.size))  # heatmap untouched
+    assert result.max_score == float(result.heatmap.max())
+    assert result.mean_score == float(result.heatmap.mean())
+    assert result.area_pct == float(result.mask.mean() * 100)
+    assert result.area_pct_090 == float((result.heatmap > 0.9).mean() * 100)
+    assert result.top01pct_mean == regions.top_fraction_mean(result.heatmap)
+    assert result.n_regions == 1 and result.regions[0].x0 == 0
+    assert result.largest_region_pct == pytest.approx(result.area_pct)
+
+
 def test_small_image_heatmap_returned_at_original_resolution():
     result = dl.DinolizerDetector(model=BrightRegionModel()).predict(_half_bright(300, 200))
     assert result.heatmap.shape == (200, 300)
