@@ -65,6 +65,59 @@ def tile_grid(width: int, height: int, crop_size: int = CROP_SIZE) -> tuple[int,
     return (height * reps_h) // crop_size, (width * reps_w) // crop_size, padded
 
 
+def tiled_size(width: int, height: int, crop_size: int = CROP_SIZE) -> tuple[int, int]:
+    """(width, height) of the image PROBE tiles: the original, or the repeat-padded image."""
+    rows, cols, padded = tile_grid(width, height, crop_size)
+    if not padded:
+        return width, height
+    reps_w = max(1, (crop_size + width - 1) // width)
+    reps_h = max(1, (crop_size + height - 1) // height)
+    return width * reps_w, height * reps_h
+
+
+def edge_tiles(width: int, height: int, crop_size: int = CROP_SIZE) -> list[tuple[int, int, str]]:
+    """(x, y, kind) of the extra tiles that cover the remainder unfold drops (our addition).
+
+    Right tiles (one per regular row, top to bottom), then bottom tiles (one per
+    regular column, left to right), then the bottom-right corner. Each is anchored
+    to the edge of the tiled image, so it uses original pixels and overlaps its
+    regular neighbour; none repeats a regular position.
+    """
+    rows, cols, _ = tile_grid(width, height, crop_size)
+    if not rows or not cols:
+        return []
+    tw, th = tiled_size(width, height, crop_size)
+    right, bottom = tw % crop_size, th % crop_size
+    tiles = []
+    if right:
+        tiles += [(tw - crop_size, r * crop_size, "right") for r in range(rows)]
+    if bottom:
+        tiles += [(c * crop_size, th - crop_size, "bottom") for c in range(cols)]
+    if right and bottom:
+        tiles.append((tw - crop_size, th - crop_size, "corner"))
+    return tiles
+
+
+def all_tiles(width: int, height: int, crop_size: int = CROP_SIZE) -> list[tuple[int, int, str]]:
+    """Regular tiles in unfold order (kind "regular"), then the edge tiles."""
+    rows, cols, _ = tile_grid(width, height, crop_size)
+    regular = [(c * crop_size, r * crop_size, "regular") for r in range(rows) for c in range(cols)]
+    return regular + edge_tiles(width, height, crop_size)
+
+
+def coverage_mask(width: int, height: int, tiles: list[tuple[int, int, str]],
+                  crop_size: int = CROP_SIZE) -> np.ndarray:
+    """Boolean (height, width) mask of original pixels inside at least one tile.
+
+    For a padded image the original sits at the top-left of the tiled image, so
+    tiles are clipped to it.
+    """
+    mask = np.zeros((height, width), dtype=bool)
+    for x, y, _ in tiles:
+        mask[y:y + crop_size, x:x + crop_size] = True
+    return mask
+
+
 def aggregate(logits: torch.Tensor) -> tuple[float, float]:
     """Mean patch logit -> (logit, sigmoid score). No patches -> logit 0, as upstream."""
     if logits.numel() == 0:
