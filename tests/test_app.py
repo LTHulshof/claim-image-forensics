@@ -184,7 +184,8 @@ def test_batch_detail_matches_single_view(app):
 
 # --- PROBE tile map (probe-tiles) --------------------------------------------
 
-PROBE_METRICS = ["P(AI-generated)", "Highest tile AI probability", "Tiles > 0.5", "Not analysed"]
+PROBE_METRICS = ["P(AI-generated)", "Highest local AI probability", "Tiles > 0.5", "Coverage",
+                 "Outside upstream score"]
 
 
 def _run_probe(at, png):
@@ -201,14 +202,17 @@ def test_single_probe_view_shows_tile_map_metrics_and_table(app):
     assert not app.exception
     assert [m.label for m in app.metric] == PROBE_METRICS
     values = {m.label: m.value for m in app.metric}
-    assert values["Tiles > 0.5"].endswith("/ 6") and values["Not analysed"] == "4.00%"
+    assert values["Tiles > 0.5"].endswith("/ 9") and values["Coverage"] == "100.00%"
+    assert values["Outside upstream score"] == "4.00%"
     captions = " ".join(c.value for c in app.caption)
-    assert "our addition, not upstream" in captions and "bottom 28 px not analysed (4.0% of the image)" in captions
+    assert "our addition, not upstream" in captions
+    assert "bottom 28 px outside the upstream score (4.0% of the image), analysed by edge tiles." in captions
     assert app.slider(key="single_probe_opacity").value == 50
-    assert app.toggle(key="single_probe_unanalysed").value is True
-    assert len(app.dataframe[0].value) == 6
+    assert app.toggle(key="single_probe_outside").value is False
+    table = app.dataframe[0].value
+    assert len(table) == 9 and sorted(table["kind"].unique()) == ["bottom", "regular"]
     app.slider(key="single_probe_opacity").set_value(90).run()
-    app.toggle(key="single_probe_unanalysed").set_value(False).run()
+    app.toggle(key="single_probe_outside").set_value(True).run()
     assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
 
 
@@ -217,7 +221,8 @@ def test_small_image_explains_missing_tile_map(app):
     assert not app.exception
     assert any("repeats it to fill its tiles" in i.value for i in app.info)
     assert [m.label for m in app.metric] == PROBE_METRICS
-    assert {m.label: m.value for m in app.metric}["Not analysed"] == "0%"
+    values = {m.label: m.value for m in app.metric}
+    assert values["Outside upstream score"] == "0%" and values["Coverage"] == "100.00%"
     assert not [s for s in app.slider if s.key == "single_probe_opacity"]
 
 
@@ -235,7 +240,7 @@ def test_batch_probe_view_matches_single_view(app):
     assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
     _run_probe(app, png)
     values = [m.value for m in app.metric]
-    assert values[:4] == values[4:] == batch_values
+    assert values[:5] == values[5:] == batch_values
 
 
 # --- legend and hover chart (probe-tile-legend) ------------------------------
@@ -260,9 +265,9 @@ def test_single_view_renders_chart_with_legend_and_tile_tooltips(app, no_network
     assert spec["autosize"]["type"] == "pad"  # Streamlit keeps our sizing: legend below, not over, the photo
     assert legend["values"] == [0, 0.25, 0.5, 0.75, 1]
     assert _tooltip_fields(spec) == ["Probability", "Tiles", "Box (px)"]
-    assert "Hover over a tile" in " ".join(c.value for c in app.caption)
+    assert "Hover over the map" in " ".join(c.value for c in app.caption)
     app.slider(key="single_probe_opacity").set_value(80).run()
-    app.toggle(key="single_probe_unanalysed").set_value(False).run()
+    app.toggle(key="single_probe_outside").set_value(True).run()
     assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
     assert len(_probe_chart_specs(app)) == 1
 

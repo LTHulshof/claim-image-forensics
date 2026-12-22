@@ -146,8 +146,9 @@ def test_outside_upstream_hatched_only_with_toggle():
     assert hatched[covered_y + 2:, :].any() and hatched[:covered_y - 2, covered_x + 1:].any()
     assert not hatched[:covered_y, :covered_x].any()                       # never inside the regular tiles
     assert (off[42:covered_y:84, 42:covered_x:84] == 200).all()            # tile centres untouched (p = 0)
-    assert tiles.unanalysed_caption(result) == \
-        f"bottom 248 px, right 18 px not analysed ({result.unanalysed_pct:.1f}% of the image)."
+    assert tiles.unanalysed_caption(result) == (
+        f"bottom 248 px, right 18 px outside the upstream score ({result.unanalysed_pct:.1f}% of the image), "
+        "analysed by edge tiles.")
 
 
 def test_max_heatmap_takes_the_maximum_where_tiles_overlap():
@@ -199,17 +200,21 @@ def test_padded_image_has_no_map():
     assert tiles.tile_overlay(img, img.size, result, 0.5) is None
 
 
-def test_tile_table_lists_every_tile_highest_first():
-    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+def test_tile_table_lists_every_tile_with_its_kind_highest_first():
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700), edges=[5.0, -5.0, 0.5])
     table = tiles.tile_table(result)
-    assert len(table) == 6
-    assert [row["tile"] for row in table] == [2, 6, 4, 1, 5, 3]
-    assert table[0] == {"tile": 2, "row": 1, "col": 2, "x0": 336, "y0": 0, "x1": 672, "y1": 336,
+    assert len(table) == 9
+    assert [row["tile"] for row in table] == [7, 2, 6, 4, 9, 1, 5, 3, 8]
+    assert table[0] == {"tile": 7, "kind": "bottom", "row": None, "col": None,
+                        "x0": 0, "y0": 364, "x1": 336, "y1": 700,
+                        "logit": 5.0, "probability": round(1 / (1 + math.exp(-5)), 4)}
+    assert table[1] == {"tile": 2, "kind": "regular", "row": 1, "col": 2, "x0": 336, "y0": 0, "x1": 672, "y1": 336,
                         "logit": 4.0, "probability": round(1 / (1 + math.exp(-4)), 4)}
 
 
 def test_caption_when_everything_is_covered():
-    assert tiles.unanalysed_caption(_result([0.0] * 2, 2, 1, (336, 672))) == "Every pixel is inside a tile."
+    assert tiles.unanalysed_caption(_result([0.0] * 2, 2, 1, (336, 672))) == \
+        "Every pixel is inside a regular tile, so the upstream score sees the whole image."
 
 
 def test_invalid_opacity():

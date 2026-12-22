@@ -126,21 +126,31 @@ def tile_overlay(base: Image.Image, original_size: tuple[int, int], result: Prob
 
 
 def unanalysed_caption(result: ProbeResult) -> str:
+    """Which pixels the upstream score ignores, and that edge tiles analyse them."""
     bottom, right = result.unanalysed_px
     parts = [f"bottom {bottom} px" if bottom else "", f"right {right} px" if right else ""]
     parts = [p for p in parts if p]
     if not parts:
-        return "Every pixel is inside a tile."
-    return f"{', '.join(parts)} not analysed ({result.unanalysed_pct:.1f}% of the image)."
+        return "Every pixel is inside a regular tile, so the upstream score sees the whole image."
+    covered = "analysed by edge tiles" if result.edge_logits else "not analysed"
+    return (f"{', '.join(parts)} outside the upstream score ({result.unanalysed_pct:.1f}% of the image), "
+            f"{covered}.")
 
 
 def tile_table(result: ProbeResult) -> list[dict]:
-    """Every tile with position, logit and probability, highest probability first."""
-    rows = [{"tile": i + 1, "row": i // result.tile_cols + 1, "col": i % result.tile_cols + 1,
-             "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-             "logit": round(logit, 4), "probability": round(score, 4)}
-            for i, ((x0, y0, x1, y1), logit, score)
-            in enumerate(zip(tile_boxes(result), result.tile_logits, result.tile_scores))]
+    """Every tile (regular and edge) with kind, position, logit and probability, highest first.
+
+    Tile numbers follow ProbeResult.all_tiles: regular tiles in unfold order, then edge tiles.
+    Row and column are given for regular tiles only.
+    """
+    size, cols = result.tile_size, result.tile_cols
+    rows = []
+    for i, (x, y, kind, logit) in enumerate(result.all_tiles):
+        regular = kind == "regular"
+        rows.append({"tile": i + 1, "kind": kind,
+                     "row": i // cols + 1 if regular else None, "col": i % cols + 1 if regular else None,
+                     "x0": x, "y0": y, "x1": x + size, "y1": y + size,
+                     "logit": round(logit, 4), "probability": round(_sigmoid(logit), 4)})
     return sorted(rows, key=lambda row: (-row["probability"], row["tile"]))
 
 
