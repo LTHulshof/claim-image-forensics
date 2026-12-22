@@ -12,12 +12,16 @@ from stubs import MeanPixelModel, probe_stub
 RUN = RunInfo(0.1, "cpu", "fp32", 1.0, "test")
 
 
-def _result(logits, rows, cols, size, padded=False):
+def _result(logits, rows, cols, size, padded=False, edges=None):
+    """A ProbeResult; `edges` gives the edge-tile logits in probe.edge_tiles order."""
     t = torch.tensor(logits, dtype=torch.float32)
     logit, score = probe.aggregate(t)
+    boxes = probe.edge_tiles(*size) if edges is not None else []
+    assert edges is None or len(edges) == len(boxes)
     return ProbeResult(score, logit, "AI-generated" if score > 0.5 else "real", len(logits), RUN,
                        tile_logits=[float(v) for v in t], tile_rows=rows, tile_cols=cols,
-                       padded=padded, image_size=size)
+                       padded=padded, image_size=size,
+                       edge_logits=[float(v) for v in (edges or [])], edge_boxes=boxes)
 
 
 def _tiled_image(width, height, seed=0):
@@ -131,19 +135,51 @@ def test_tile_alpha_follows_opacity_times_probability():
         assert np.allclose(out[150, 150 + col * 336], np.rint(colour * 0.8 * p), atol=1)
 
 
-def test_large_photo_strips_hatched_only_with_toggle():
+def test_outside_upstream_hatched_only_with_toggle():
     w, h = 4386 // 4, 3272 // 4                    # preview at a quarter of the original
     base = Image.new("RGB", (w, h), (200, 200, 200))
-    result = _result([LOGIT_ZERO_PROB] * 117, 9, 13, (4386, 3272))
+    result = _result([LOGIT_ZERO_PROB] * 117, 9, 13, (4386, 3272), edges=[LOGIT_ZERO_PROB] * 23)
     covered_x, covered_y = round(13 * 336 / 4), round(9 * 336 / 4)
-    on = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5, show_unanalysed=True))
-    off = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5, show_unanalysed=False))
-    assert (on[covered_y + 2:, :covered_x - 2] != 200).all(axis=-1).all()    # bottom strip washed
-    assert (on[:covered_y - 2, covered_x + 1:] != 200).all(axis=-1).all()    # right strip washed
-    assert (on[42:covered_y:84, 42:covered_x:84] == 200).all()                # tile centres untouched (p = 0)
-    assert (off[covered_y + 2:, :] == 200).all() and (off[:, covered_x + 1:] == 200).all()
+    on = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5, show_outside_upstream=True))
+    off = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5))
+    hatched = (on != off).any(axis=-1)
+    assert hatched[covered_y + 2:, :].any() and hatched[:covered_y - 2, covered_x + 1:].any()
+    assert not hatched[:covered_y, :covered_x].any()                       # never inside the regular tiles
+    assert (off[42:covered_y:84, 42:covered_x:84] == 200).all()            # tile centres untouched (p = 0)
     assert tiles.unanalysed_caption(result) == \
         f"bottom 248 px, right 18 px not analysed ({result.unanalysed_pct:.1f}% of the image)."
+
+
+def test_max_heatmap_takes_the_maximum_where_tiles_overlap():
+    # 1008 x 700: 2 x 3 regular tiles, 3 bottom edge tiles at y = 364 overlapping row 2
+    regular = [-4.0, -4.0, -4.0, -4.0, 2.0, -4.0]
+    edges = [1.0, -1.0, 3.0]
+    result = _result(regular, 2, 3, (1008, 700), edges=edges)
+    heat = tiles.max_heatmap(result, (1008, 700))
+    sig = lambda v: np.float32(1 / (1 + math.exp(-v)))  # noqa: E731
+    assert not np.isnan(heat).any()                                       # every pixel covered
+    assert heat[100, 100] == sig(-4.0) and heat[350, 100] == sig(-4.0)     # above the edge tiles (y < 364)
+    assert heat[400, 100] == sig(1.0)                                      # row 2 + bottom edge 1
+    assert heat[400, 500] == sig(2.0)                                      # regular 2.0 beats edge -1.0
+    assert heat[690, 800] == sig(3.0)                                      # only the bottom edge tile
+    assert heat.max() == np.float32(result.max_local_score)
+    assert result.max_local_score == pytest.approx(float(sig(3.0)))
+
+
+def test_heatmap_overlay_colours_the_edge_strip():
+    img = Image.new("RGB", (1008, 700), (0, 0, 0))
+    result = _result([LOGIT_ZERO_PROB] * 6, 2, 3, img.size, edges=[LOGIT_ZERO_PROB, 4.0, LOGIT_ZERO_PROB])
+    out = np.asarray(tiles.tile_overlay(img, img.size, result, 1.0)).astype(int)
+    assert out[690, 500].sum() > 0 and out[690, 100].sum() == 0 and out[300, 500].sum() == 0
+
+
+def test_edge_tile_boundaries_are_dashed():
+    img = Image.new("RGB", (1008, 700), (0, 0, 0))
+    result = _result([LOGIT_ZERO_PROB] * 6, 2, 3, img.size, edges=[LOGIT_ZERO_PROB] * 3)
+    out = np.asarray(tiles.tile_overlay(img, img.size, result, 1.0)).astype(int).sum(axis=-1)
+    edge_top = out[364, 1:335] > 0                                         # bottom edge tile's top line
+    assert 0.4 < edge_top.mean() < 0.8                                     # dashes, not a solid line
+    assert (out[336, 1:1007] > 0).all()                                    # regular boundary stays solid
 
 
 def test_preview_scaling_places_tile_boundaries():
@@ -230,7 +266,7 @@ def test_tile_and_strip_targets_match_the_tile_table():
 @pytest.mark.parametrize("show", [True, False])
 def test_large_photo_strip_targets_regardless_of_toggle(show):
     result = _result([0.0] * 117, 9, 13, (4386, 3272))
-    d = _chart_dict(result, (4386, 3272), show_unanalysed=show)
+    d = _chart_dict(result, (4386, 3272), show_outside_upstream=show)
     sizes = sorted(s["Size"] for s in _layer_data(d, 2))
     assert sizes == ["bottom 248 px of the photo", "right 18 px of the photo"]
 

@@ -1,4 +1,4 @@
-"""PROBE tile map: overlay of per-tile AI probabilities and the unanalysed strips.
+"""PROBE tile map: max heatmap of regular and edge tile AI probabilities.
 
 Display only. Everything is drawn from the tile logits and geometry kept in
 ProbeResult; the PROBE score, logit and label are untouched.
@@ -9,15 +9,15 @@ import numpy as np
 from PIL import Image
 
 from forensics import overlay
-from forensics.results import ProbeResult
+from forensics.results import ProbeResult, _sigmoid
 
 GRID_RGB = (128, 128, 128)
 GRID_ALPHA = 0.5
-WASH_RGB = (128, 128, 128)
-WASH_ALPHA = 0.35
+EDGE_GRID_ALPHA = 0.8   # dashed edge-tile boundaries
+DASH_ON, DASH_PERIOD = 6, 10
 HATCH_RGB = (60, 60, 60)
-HATCH_ALPHA = 0.8
-HATCH_PERIOD = 10   # display pixels between diagonal hatch lines
+HATCH_ALPHA = 0.35      # light: "outside the upstream score" is information, not a gap
+HATCH_PERIOD = 10       # display pixels between diagonal hatch lines
 HATCH_WIDTH = 2
 
 
@@ -27,19 +27,72 @@ def _edges(n: int, tile: int, scale: float, limit: int) -> list[int]:
 
 
 def tile_boxes(result: ProbeResult) -> list[tuple[int, int, int, int]]:
-    """Original-pixel box (x0, y0, x1, y1) of each tile, in tile_logits order."""
+    """Original-pixel box (x0, y0, x1, y1) of each regular tile, in tile_logits order."""
     s = result.tile_size
     return [(c * s, r * s, (c + 1) * s, (r + 1) * s)
             for r in range(result.tile_rows) for c in range(result.tile_cols)]
 
 
+def display_tiles(result: ProbeResult, size: tuple[int, int]) -> list[dict]:
+    """Every tile (regular, then edge) with its box in display pixels of `size`.
+
+    Boundaries are rounded the same way as the regular grid (_edges), so a
+    tile's edge and its neighbour's line up exactly.
+    """
+    width, height = size
+    sx, sy = width / result.image_size[0], height / result.image_size[1]
+    out = []
+    for i, (x, y, kind, logit) in enumerate(result.all_tiles):
+        x1, y1 = x + result.tile_size, y + result.tile_size
+        out.append({"n": i + 1, "kind": kind, "logit": logit, "p": _sigmoid(logit),
+                    "x0": x, "y0": y, "x1": x1, "y1": y1,
+                    "dx0": min(width, round(x * sx)), "dx1": min(width, round(x1 * sx)),
+                    "dy0": min(height, round(y * sy)), "dy1": min(height, round(y1 * sy))})
+    return out
+
+
+def max_heatmap(result: ProbeResult, size: tuple[int, int]) -> np.ndarray:
+    """(height, width) float32: each pixel's maximum probability over the tiles covering it.
+
+    NaN where no tile covers a pixel (only possible for results without edge tiles).
+    """
+    width, height = size
+    heat = np.full((height, width), np.nan, dtype=np.float32)
+    for t in display_tiles(result, size):
+        block = heat[t["dy0"]:t["dy1"], t["dx0"]:t["dx1"]]
+        np.fmax(block, np.float32(t["p"]), out=block)
+    return heat
+
+
+def _box_outline(mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, dashed: bool) -> None:
+    height, width = mask.shape
+    xr, yb = min(x1, width - 1), min(y1, height - 1)
+    xs, ys = np.arange(x0, xr + 1), np.arange(y0, yb + 1)
+    if dashed:
+        xs, ys = xs[(xs % DASH_PERIOD) < DASH_ON], ys[(ys % DASH_PERIOD) < DASH_ON]
+    for y in (y0, yb):
+        mask[y, xs] = True
+    for x in (x0, xr):
+        mask[ys, x] = True
+
+
+def outside_upstream(result: ProbeResult, size: tuple[int, int]) -> np.ndarray:
+    """Display mask of pixels outside every regular tile (ignored by the upstream score)."""
+    width, height = size
+    gap = np.ones((height, width), dtype=bool)
+    gap[:round(result.tile_rows * result.tile_size * height / result.image_size[1]),
+        :round(result.tile_cols * result.tile_size * width / result.image_size[0])] = False
+    return gap
+
+
 def tile_overlay(base: Image.Image, original_size: tuple[int, int], result: ProbeResult,
-                 opacity: float, show_unanalysed: bool = True) -> Image.Image | None:
-    """Tiles coloured by probability at opacity x probability, with grid and hatched gaps.
+                 opacity: float, show_outside_upstream: bool = False) -> Image.Image | None:
+    """The max heatmap at opacity x probability, regular grid solid, edge tiles dashed.
 
     `base` is the full photo or a smaller preview of it; tile positions are
-    scaled from `original_size`. Returns None for repeat-padded images, whose
-    tiles contain repeated copies of the photo.
+    scaled from `original_size`. With `show_outside_upstream`, the pixels outside
+    every regular tile are lightly hatched. Returns None for repeat-padded
+    images, whose tiles contain repeated copies of the photo.
     """
     if not 0.0 <= opacity <= 1.0:
         raise ValueError("opacity must be between 0 and 1")
@@ -47,35 +100,28 @@ def tile_overlay(base: Image.Image, original_size: tuple[int, int], result: Prob
         return None
     base = base.convert("RGB")
     width, height = base.size
-    xs = _edges(result.tile_cols, result.tile_size, width / original_size[0], width)
-    ys = _edges(result.tile_rows, result.tile_size, height / original_size[1], height)
     out = np.asarray(base, dtype=np.float32).copy()
 
-    scores = np.array(result.tile_scores, dtype=np.float32).reshape(result.tile_rows, result.tile_cols)
-    colours = overlay.colorize(scores).astype(np.float32)
-    for r in range(result.tile_rows):
-        for c in range(result.tile_cols):
-            alpha = opacity * float(scores[r, c])
-            if alpha:
-                block = out[ys[r]:ys[r + 1], xs[c]:xs[c + 1]]
-                block[...] = block * (1 - alpha) + colours[r, c] * alpha
+    heat = max_heatmap(result, (width, height))
+    covered = ~np.isnan(heat)
+    values = np.where(covered, heat, 0.0).astype(np.float32)
+    alpha = (opacity * values)[..., None]
+    out = out * (1 - alpha) + overlay.colorize(values).astype(np.float32) * alpha
 
     if opacity > 0:
-        grid = np.zeros((height, width), dtype=bool)
-        for x in xs:
-            grid[ys[0]:ys[-1], min(x, width - 1)] = True
-        for y in ys:
-            grid[min(y, height - 1), xs[0]:xs[-1]] = True
-        out[grid] = out[grid] * (1 - GRID_ALPHA) + np.array(GRID_RGB) * GRID_ALPHA
+        solid = np.zeros((height, width), dtype=bool)
+        dashed = np.zeros((height, width), dtype=bool)
+        for t in display_tiles(result, (width, height)):
+            _box_outline(dashed if t["kind"] != "regular" else solid,
+                         t["dx0"], t["dy0"], t["dx1"], t["dy1"], t["kind"] != "regular")
+        dashed &= ~solid
+        out[solid] = out[solid] * (1 - GRID_ALPHA) + np.array(GRID_RGB) * GRID_ALPHA
+        out[dashed] = out[dashed] * (1 - EDGE_GRID_ALPHA) + np.array(GRID_RGB) * EDGE_GRID_ALPHA
 
-    if show_unanalysed:
-        gap = np.ones((height, width), dtype=bool)
-        gap[:ys[-1], :xs[-1]] = False
-        if gap.any():
-            out[gap] = out[gap] * (1 - WASH_ALPHA) + np.array(WASH_RGB) * WASH_ALPHA
-            yy, xx = np.mgrid[0:height, 0:width]
-            hatch = gap & (((xx + yy) % HATCH_PERIOD) < HATCH_WIDTH)
-            out[hatch] = out[hatch] * (1 - HATCH_ALPHA) + np.array(HATCH_RGB) * HATCH_ALPHA
+    if show_outside_upstream:
+        yy, xx = np.mgrid[0:height, 0:width]
+        hatch = outside_upstream(result, (width, height)) & (((xx + yy) % HATCH_PERIOD) < HATCH_WIDTH)
+        out[hatch] = out[hatch] * (1 - HATCH_ALPHA) + np.array(HATCH_RGB) * HATCH_ALPHA
     return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8))
 
 
@@ -158,7 +204,7 @@ def _data_uri(image: Image.Image) -> str:
 
 
 def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeResult, opacity: float,
-               show_unanalysed: bool = True, max_width: int = CHART_MAX_WIDTH):
+               show_outside_upstream: bool = False, max_width: int = CHART_MAX_WIDTH):
     """Layered Vega-Lite chart: the tile_overlay picture, hover targets and a colour legend.
 
     Returns None for repeat-padded images (no tile map). Fully offline: the
@@ -171,7 +217,7 @@ def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeR
         return None
     width, height = chart_size(base.size, max_width)
     picture = tile_overlay(base.convert("RGB").resize((width, height), Image.BILINEAR),
-                           original_size, result, opacity, show_unanalysed)
+                           original_size, result, opacity, show_outside_upstream)
     tile_rows, strip_rows = hover_targets(result, (width, height))
     x_scale = alt.Scale(domain=[0, width], nice=False, zero=False)
     y_scale = alt.Scale(domain=[0, height], nice=False, zero=False, reverse=True)
