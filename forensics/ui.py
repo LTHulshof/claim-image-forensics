@@ -107,7 +107,10 @@ def show_probe_view(base, original_size: tuple[int, int], result: ProbeResult, k
     else:
         opacity = st.slider("Tile opacity (%)", 0, 100, 50, key=f"{key}_probe_opacity") / 100
         show_gaps = st.toggle("Show unanalysed areas", value=True, key=f"{key}_probe_unanalysed")
-        st.image(tiles.tile_overlay(base, original_size, result, opacity, show_gaps), width="stretch")
+        st.altair_chart(tiles.tile_chart(base, original_size, result, opacity, show_gaps), width="content",
+                        key=f"{key}_probe_chart")
+        st.caption("Hover over a tile for its exact probability. Legend colours are shown at full strength; "
+                   "on the photo, lower probabilities are drawn more transparently.")
         st.caption(tiles.unanalysed_caption(result))
     with st.expander(f"All {len(result.tile_logits)} tiles"):
         st.dataframe(pd.DataFrame(tiles.tile_table(result)), hide_index=True, key=f"{key}_probe_tiles")

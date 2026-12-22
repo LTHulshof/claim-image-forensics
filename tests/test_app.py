@@ -236,3 +236,51 @@ def test_batch_probe_view_matches_single_view(app):
     _run_probe(app, png)
     values = [m.value for m in app.metric]
     assert values[:4] == values[4:] == batch_values
+
+
+# --- legend and hover chart (probe-tile-legend) ------------------------------
+
+import json  # noqa: E402
+
+
+def _probe_chart_specs(at):
+    return [json.loads(c.proto.spec) for c in at.get("vega_lite_chart")]
+
+
+def _tooltip_fields(spec):
+    return [f["field"] for f in spec["layer"][1]["encoding"]["tooltip"]]
+
+
+def test_single_view_renders_chart_with_legend_and_tile_tooltips(app, no_network):
+    _run_probe(app, _png(w=1008, h=700))
+    assert not app.exception and no_network == []
+    (spec,) = _probe_chart_specs(app)
+    legend = spec["layer"][1]["encoding"]["color"]["legend"]
+    assert legend["orient"] == "right" and legend["values"] == [0, 0.25, 0.5, 0.75, 1]
+    assert _tooltip_fields(spec) == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
+    assert "Hover over a tile" in " ".join(c.value for c in app.caption)
+    app.slider(key="single_probe_opacity").set_value(80).run()
+    app.toggle(key="single_probe_unanalysed").set_value(False).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+    assert len(_probe_chart_specs(app)) == 1
+
+
+def test_batch_chart_has_same_tooltip_values_as_single(app):
+    png = _png(w=1008, h=700)
+    app.file_uploader(key="batch_upload").set_value([("car.png", png, "image/png")])
+    app.run()
+    app.radio(key="batch_choice").set_value("PROBE-DINOv2").run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    (batch_spec,) = _probe_chart_specs(app)
+    assert _tooltip_fields(batch_spec) == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
+    _run_probe(app, png)
+    single_spec, batch_again = _probe_chart_specs(app)
+    assert stubs.PREDICT_CALLS["n"] == 2
+    assert single_spec["layer"][1]["encoding"] == batch_again["layer"][1]["encoding"]
+
+
+def test_padded_image_renders_no_chart(app):
+    _run_probe(app, _png(w=300, h=200))
+    assert not app.exception and _probe_chart_specs(app) == []
