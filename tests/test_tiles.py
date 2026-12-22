@@ -248,9 +248,9 @@ def test_preview_targets_are_scaled_with_same_values():
 def test_background_is_an_embedded_png_at_chart_size_and_nothing_is_fetched():
     result = _result([0.0] * 117, 9, 13, (4386, 3272))
     d = _chart_dict(result, (1600, 1194))
-    (bg,) = _layer_data(d, 0)
-    assert bg["url"].startswith("data:image/png;base64,")
-    picture = Image.open(io.BytesIO(base64.b64decode(bg["url"].split(",", 1)[1])))
+    url = d["layer"][0]["mark"]["url"]
+    assert url.startswith("data:image/png;base64,")
+    picture = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
     assert picture.size == (d["width"], d["height"]) == (900, round(1194 * 900 / 1600))
     spec = json.dumps(d)
     assert [u for u in re.findall(r"https?://[^\"]+", spec) if u != d["$schema"]] == []
@@ -265,3 +265,17 @@ def test_padded_image_has_no_chart():
     img = _photo(300, 200)
     result = probe_stub().predict(img)
     assert tiles.tile_chart(img, img.size, result, 0.5) is None
+
+
+def test_background_picture_never_gets_a_tooltip():
+    """Regression: Streamlit's chart theme enables tooltips on every mark; the
+    background picture must not expose its multi-megabyte data URI as one."""
+    d = _chart_dict(_result([0.0] * 6, 2, 3, (1008, 700)), (1008, 700))
+    background = d["layer"][0]
+    assert background["mark"]["type"] == "image"
+    assert background["mark"]["tooltip"] is False
+    assert "url" not in background.get("encoding", {})
+    assert background["mark"]["url"].startswith("data:image/png;base64,")
+    for layer in d["layer"][1:]:
+        fields = [t["field"] for t in layer["encoding"]["tooltip"]]
+        assert "url" not in fields and all(len(f) < 40 for f in fields)

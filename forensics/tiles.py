@@ -180,9 +180,12 @@ def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeR
         return {"x": alt.X("cx0:Q", scale=x_scale, axis=None), "x2": "cx1:Q",
                 "y": alt.Y("cy0:Q", scale=y_scale, axis=None), "y2": "cy1:Q"}
 
-    background = alt.Chart(pd.DataFrame([{"x": 0, "y": 0, "url": _data_uri(picture)}])).mark_image(
-        width=width, height=height, align="left", baseline="top",
-    ).encode(x=alt.X("x:Q", scale=x_scale, axis=None), y=alt.Y("y:Q", scale=y_scale, axis=None), url="url:N")
+    # The picture is a mark property, not a data field, and its tooltip is off:
+    # Streamlit's chart theme enables tooltips on every mark, which would try to
+    # show the multi-megabyte data URI and hang the browser.
+    background = alt.Chart(pd.DataFrame([{"x": 0, "y": 0}])).mark_image(
+        url=_data_uri(picture), width=width, height=height, align="left", baseline="top", tooltip=False,
+    ).encode(x=alt.X("x:Q", scale=x_scale, axis=None), y=alt.Y("y:Q", scale=y_scale, axis=None))
     tiles_layer = alt.Chart(pd.DataFrame(tile_rows)).mark_rect(opacity=HOVER_OPACITY).encode(
         **position(),
         color=alt.Color("Probability:Q", title="AI probability",
