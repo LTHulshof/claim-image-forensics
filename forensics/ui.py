@@ -8,7 +8,7 @@ from typing import Callable
 import pandas as pd
 import streamlit as st
 
-from forensics import batch, gates, overlay, regions, runtime
+from forensics import batch, gates, overlay, regions, runtime, tiles
 from forensics.images import UnsupportedImage, load_image
 from forensics.registry import MODEL_KEYS, MODEL_NAMES, Loaded, Settings
 from forensics.results import DinolizerResult, ProbeResult, Region
@@ -83,12 +83,34 @@ def run_info(result) -> str:
     return f"{r.time_s:.2f} s · {r.device} · {r.dtype} · peak {r.peak_mem_mb:.0f} MB ({r.mem_source})"
 
 
-def show_probe(result: ProbeResult) -> None:
+def show_probe_view(base, original_size: tuple[int, int], result: ProbeResult, key: str) -> None:
+    """The same PROBE view for single images and batch items (base = photo or preview)."""
     st.subheader("PROBE-DINOv2: AI-generated score")
-    st.metric("P(AI-generated)", f"{result.score:.3f}", help="Sigmoid of the mean patch logit; threshold 0.5.")
+    st.metric("P(AI-generated)", f"{result.score:.3f}",
+              help="Upstream score: sigmoid of the mean tile logit; threshold 0.5.")
     st.progress(min(max(result.score, 0.0), 1.0))
-    st.write(f"Label at 0.5: **{result.label}** · {result.n_patches} patches")
+    st.write(f"Label at 0.5: **{result.label}** · {result.n_patches} tiles of "
+             f"{result.tile_size}×{result.tile_size} px")
     st.caption(run_info(result))
+    cols = st.columns(3)
+    cols[0].metric("Highest tile AI probability", f"{result.max_tile_score:.3f}",
+                   help="Sigmoid of the highest tile logit. The upstream score averages all tiles, "
+                        "which can hide one suspicious tile.")
+    cols[1].metric("Tiles > 0.5", f"{result.tiles_over_05} / {len(result.tile_logits)}")
+    cols[2].metric("Not analysed", pct(result.unanalysed_pct),
+                   help="Share of the image outside every tile; upstream drops this remainder.")
+    st.caption("Tile scores are our addition, not upstream, and not yet validated as a localisation "
+               "signal: an indicator for further investigation, not proof.")
+    if result.padded:
+        st.info("This image is smaller than 336 px on at least one side. PROBE repeats it to fill its tiles, "
+                "so the tiles contain repeated copies of the photo and no tile map is shown.")
+    else:
+        opacity = st.slider("Tile opacity (%)", 0, 100, 50, key=f"{key}_probe_opacity") / 100
+        show_gaps = st.toggle("Show unanalysed areas", value=True, key=f"{key}_probe_unanalysed")
+        st.image(tiles.tile_overlay(base, original_size, result, opacity, show_gaps), width="stretch")
+        st.caption(tiles.unanalysed_caption(result))
+    with st.expander(f"All {len(result.tile_logits)} tiles"):
+        st.dataframe(pd.DataFrame(tiles.tile_table(result)), hide_index=True, key=f"{key}_probe_tiles")
 
 
 def pct(value: float) -> str:
@@ -190,7 +212,7 @@ def single_tab(factory: Factory, settings: Settings, save_folder: Path | None, s
     for key in CHOICES[choice]:
         result = results.get((run_key, key))
         if isinstance(result, ProbeResult):
-            show_probe(result)
+            show_probe_view(image, image.size, result, "single")
         elif isinstance(result, DinolizerResult):
             show_dinolizer(image, result, "single")
 
@@ -204,7 +226,7 @@ def show_batch_detail(items: list[batch.BatchItem]) -> None:
     item = next(i for i in viewable if i.filename == name)
     st.image(item.preview, caption=f"{item.filename} · {item.width}×{item.height}", width="stretch")
     if item.probe is not None:
-        st.write(f"PROBE score **{item.probe.score:.3f}** ({item.probe.label}) · {run_info(item.probe)}")
+        show_probe_view(item.preview, (item.width, item.height), item.probe, "batch")
     if item.dinolizer is not None and item.preview_heatmap is not None:
         st.subheader("DinoLizer: manipulation localisation")
         show_dinolizer_view(item.preview, item.preview_heatmap.astype("float32"), item.preview_mask,

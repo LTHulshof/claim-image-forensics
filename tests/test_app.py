@@ -180,3 +180,59 @@ def test_batch_detail_matches_single_view(app):
     _upload_and_run(app, "DinoLizer")  # same image in the single view (rendered before the batch tab)
     values = [m.value for m in app.metric]
     assert values[:6] == values[6:] == batch_values
+
+
+# --- PROBE tile map (probe-tiles) --------------------------------------------
+
+PROBE_METRICS = ["P(AI-generated)", "Highest tile AI probability", "Tiles > 0.5", "Not analysed"]
+
+
+def _run_probe(at, png):
+    at.file_uploader(key="single_upload").set_value(("car.png", png, "image/png"))
+    at.run()
+    at.radio(key="single_choice").set_value("PROBE-DINOv2")
+    at.run()
+    at.button(key="single_run").click()
+    at.run()
+
+
+def test_single_probe_view_shows_tile_map_metrics_and_table(app):
+    _run_probe(app, _png(w=1008, h=700))
+    assert not app.exception
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    values = {m.label: m.value for m in app.metric}
+    assert values["Tiles > 0.5"].endswith("/ 6") and values["Not analysed"] == "4.00%"
+    captions = " ".join(c.value for c in app.caption)
+    assert "our addition, not upstream" in captions and "bottom 28 px not analysed (4.0% of the image)" in captions
+    assert app.slider(key="single_probe_opacity").value == 50
+    assert app.toggle(key="single_probe_unanalysed").value is True
+    assert len(app.dataframe[0].value) == 6
+    app.slider(key="single_probe_opacity").set_value(90).run()
+    app.toggle(key="single_probe_unanalysed").set_value(False).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+
+
+def test_small_image_explains_missing_tile_map(app):
+    _run_probe(app, _png(w=300, h=200))
+    assert not app.exception
+    assert any("repeats it to fill its tiles" in i.value for i in app.info)
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    assert {m.label: m.value for m in app.metric}["Not analysed"] == "0%"
+    assert not [s for s in app.slider if s.key == "single_probe_opacity"]
+
+
+def test_batch_probe_view_matches_single_view(app):
+    png = _png(w=1008, h=700)
+    app.file_uploader(key="batch_upload").set_value([("car.png", png, "image/png")])
+    app.run()
+    app.radio(key="batch_choice").set_value("PROBE-DINOv2").run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    batch_values = [m.value for m in app.metric]
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    app.slider(key="batch_probe_opacity").set_value(20).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+    _run_probe(app, png)
+    values = [m.value for m in app.metric]
+    assert values[:4] == values[4:] == batch_values
