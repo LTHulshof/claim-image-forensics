@@ -96,3 +96,106 @@ def tile_table(result: ProbeResult) -> list[dict]:
             for i, ((x0, y0, x1, y1), logit, score)
             in enumerate(zip(tile_boxes(result), result.tile_logits, result.tile_scores))]
     return sorted(rows, key=lambda row: (-row["probability"], row["tile"]))
+
+
+# --- interactive chart: legend and hover (probe-tile-legend) -----------------
+
+CHART_MAX_WIDTH = 900
+LEGEND_VALUES = [0, 0.25, 0.5, 0.75, 1]
+LEGEND_STOPS = 11
+NOT_ANALYSED = "Not analysed (outside every PROBE tile)"
+HOVER_OPACITY = 0.001   # invisible, but still picked up by the pointer
+
+
+def chart_size(base_size: tuple[int, int], max_width: int = CHART_MAX_WIDTH) -> tuple[int, int]:
+    width, height = base_size
+    w = min(width, max_width)
+    return w, max(1, round(height * w / width))
+
+
+def legend_colours(stops: int = LEGEND_STOPS) -> list[str]:
+    """Hex colours of overlay.colorize at evenly spaced probabilities 0..1 (the map's own scale)."""
+    values = np.linspace(0.0, 1.0, stops, dtype=np.float32).reshape(1, -1)
+    return ["#{:02x}{:02x}{:02x}".format(*rgb) for rgb in overlay.colorize(values)[0]]
+
+
+def hover_targets(result: ProbeResult, size: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+    """(tile targets, unanalysed-strip targets) with boxes in chart pixels of `size`.
+
+    Tile values come from tile_table, so hover and table always agree; tile
+    edges are computed as in tile_overlay so targets line up with the drawn grid.
+    """
+    width, height = size
+    xs = _edges(result.tile_cols, result.tile_size, width / result.image_size[0], width)
+    ys = _edges(result.tile_rows, result.tile_size, height / result.image_size[1], height)
+    tile_targets = []
+    for row in sorted(tile_table(result), key=lambda r: r["tile"]):
+        r, c = row["row"] - 1, row["col"] - 1
+        tile_targets.append({
+            "cx0": xs[c], "cx1": xs[c + 1], "cy0": ys[r], "cy1": ys[r + 1],
+            "Tile": row["tile"], "Row": row["row"], "Column": row["col"],
+            "Probability": row["probability"], "Logit": row["logit"],
+            "Box (px)": f"x {row['x0']}–{row['x1']}, y {row['y0']}–{row['y1']}",
+        })
+    bottom, right = result.unanalysed_px
+    strips = []
+    if bottom:
+        strips.append({"cx0": 0, "cx1": width, "cy0": ys[-1], "cy1": height,
+                       "Area": NOT_ANALYSED, "Size": f"bottom {bottom} px of the photo"})
+    if right:
+        strips.append({"cx0": xs[-1], "cx1": width, "cy0": 0, "cy1": ys[-1],
+                       "Area": NOT_ANALYSED, "Size": f"right {right} px of the photo"})
+    return tile_targets, strips
+
+
+def _data_uri(image: Image.Image) -> str:
+    import base64
+    import io
+
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeResult, opacity: float,
+               show_unanalysed: bool = True, max_width: int = CHART_MAX_WIDTH):
+    """Layered Vega-Lite chart: the tile_overlay picture, hover targets and a colour legend.
+
+    Returns None for repeat-padded images (no tile map). Fully offline: the
+    picture is embedded as a data URI.
+    """
+    import altair as alt
+    import pandas as pd
+
+    if result.padded or not result.tile_logits:
+        return None
+    width, height = chart_size(base.size, max_width)
+    picture = tile_overlay(base.convert("RGB").resize((width, height), Image.BILINEAR),
+                           original_size, result, opacity, show_unanalysed)
+    tile_rows, strip_rows = hover_targets(result, (width, height))
+    x_scale = alt.Scale(domain=[0, width], nice=False, zero=False)
+    y_scale = alt.Scale(domain=[0, height], nice=False, zero=False, reverse=True)
+
+    def position():
+        return {"x": alt.X("cx0:Q", scale=x_scale, axis=None), "x2": "cx1:Q",
+                "y": alt.Y("cy0:Q", scale=y_scale, axis=None), "y2": "cy1:Q"}
+
+    background = alt.Chart(pd.DataFrame([{"x": 0, "y": 0, "url": _data_uri(picture)}])).mark_image(
+        width=width, height=height, align="left", baseline="top",
+    ).encode(x=alt.X("x:Q", scale=x_scale, axis=None), y=alt.Y("y:Q", scale=y_scale, axis=None), url="url:N")
+    tiles_layer = alt.Chart(pd.DataFrame(tile_rows)).mark_rect(opacity=HOVER_OPACITY).encode(
+        **position(),
+        color=alt.Color("Probability:Q", title="AI probability",
+                        scale=alt.Scale(domain=[0, 1], range=legend_colours()),
+                        legend=alt.Legend(orient="right", values=LEGEND_VALUES, format=".2f",
+                                          gradientLength=height, gradientThickness=16)),
+        tooltip=[alt.Tooltip("Tile:Q"), alt.Tooltip("Row:Q"), alt.Tooltip("Column:Q"),
+                 alt.Tooltip("Probability:Q", format=".4f"), alt.Tooltip("Logit:Q", format=".4f"),
+                 alt.Tooltip("Box (px):N")],
+    )
+    layers = [background, tiles_layer]
+    if strip_rows:
+        layers.append(alt.Chart(pd.DataFrame(strip_rows)).mark_rect(opacity=HOVER_OPACITY, color="#808080").encode(
+            **position(), tooltip=[alt.Tooltip("Area:N"), alt.Tooltip("Size:N")]))
+    return (alt.layer(*layers).properties(width=width, height=height)
+            .configure_view(stroke=None).configure_legend(labelFontSize=12, titleFontSize=12))

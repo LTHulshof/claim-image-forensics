@@ -180,3 +180,88 @@ def test_invalid_opacity():
     img = _photo(336, 336)
     with pytest.raises(ValueError):
         tiles.tile_overlay(img, img.size, _result([0.0], 1, 1, img.size), 1.5)
+
+
+# --- legend and hover chart (probe-tile-legend) ------------------------------
+
+import base64  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+
+
+def _chart_dict(result, base_size, **kw):
+    base = Image.new("RGB", base_size, (90, 90, 90))
+    return tiles.tile_chart(base, result.image_size, result, 0.5, **kw).to_dict()
+
+
+def _layer_data(d, i):
+    return d["datasets"][d["layer"][i]["data"]["name"]]
+
+
+def test_legend_on_the_right_with_ticks_and_map_colours():
+    d = _chart_dict(_result([0.0] * 6, 2, 3, (1008, 700)), (1008, 700))
+    colour = d["layer"][1]["encoding"]["color"]
+    assert colour["legend"]["orient"] == "right"
+    assert colour["legend"]["values"] == [0, 0.25, 0.5, 0.75, 1]
+    assert colour["scale"]["domain"] == [0, 1]
+    expected = overlay.colorize(np.linspace(0, 1, 11, dtype=np.float32).reshape(1, -1))[0]
+    assert colour["scale"]["range"] == ["#{:02x}{:02x}{:02x}".format(*rgb) for rgb in expected]
+
+
+def test_tile_and_strip_targets_match_the_tile_table():
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+    d = _chart_dict(result, (1008, 700))
+    targets = _layer_data(d, 1)
+    assert len(targets) == 6
+    table = {row["tile"]: row for row in tiles.tile_table(result)}
+    for t in targets:
+        row = table[t["Tile"]]
+        assert (t["Row"], t["Column"], t["Probability"], t["Logit"]) == \
+            (row["row"], row["col"], row["probability"], row["logit"])
+        assert t["Box (px)"] == f"x {row['x0']}–{row['x1']}, y {row['y0']}–{row['y1']}"
+    tooltip = [f["field"] for f in d["layer"][1]["encoding"]["tooltip"]]
+    assert tooltip == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
+    (strip,) = _layer_data(d, 2)
+    assert strip["Area"] == tiles.NOT_ANALYSED and strip["Size"] == "bottom 28 px of the photo"
+
+
+@pytest.mark.parametrize("show", [True, False])
+def test_large_photo_strip_targets_regardless_of_toggle(show):
+    result = _result([0.0] * 117, 9, 13, (4386, 3272))
+    d = _chart_dict(result, (4386, 3272), show_unanalysed=show)
+    sizes = sorted(s["Size"] for s in _layer_data(d, 2))
+    assert sizes == ["bottom 248 px of the photo", "right 18 px of the photo"]
+
+
+def test_preview_targets_are_scaled_with_same_values():
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+    full = _layer_data(_chart_dict(result, (1008, 700)), 1)
+    preview = _layer_data(_chart_dict(result, (504, 350)), 1)
+    strip = lambda rows: [{k: v for k, v in r.items() if not k.startswith("c")} for r in rows]  # noqa: E731
+    assert strip(full) == strip(preview)
+    assert max(t["cx1"] for t in preview) == 504 and max(t["cx1"] for t in full) == 900
+    second = next(t for t in preview if t["Tile"] == 2)
+    assert (second["cx0"], second["cx1"]) == (168, 336)
+
+
+def test_background_is_an_embedded_png_at_chart_size_and_nothing_is_fetched():
+    result = _result([0.0] * 117, 9, 13, (4386, 3272))
+    d = _chart_dict(result, (1600, 1194))
+    (bg,) = _layer_data(d, 0)
+    assert bg["url"].startswith("data:image/png;base64,")
+    picture = Image.open(io.BytesIO(base64.b64decode(bg["url"].split(",", 1)[1])))
+    assert picture.size == (d["width"], d["height"]) == (900, round(1194 * 900 / 1600))
+    spec = json.dumps(d)
+    assert [u for u in re.findall(r"https?://[^\"]+", spec) if u != d["$schema"]] == []
+
+
+def test_chart_keeps_aspect_ratio_and_small_images_are_not_upscaled():
+    assert tiles.chart_size((4386, 3272)) == (900, round(3272 * 900 / 4386))
+    assert tiles.chart_size((700, 500)) == (700, 500)
+
+
+def test_padded_image_has_no_chart():
+    img = _photo(300, 200)
+    result = probe_stub().predict(img)
+    assert tiles.tile_chart(img, img.size, result, 0.5) is None
