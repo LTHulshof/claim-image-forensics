@@ -280,3 +280,14 @@ def test_background_picture_never_gets_a_tooltip():
     for layer in d["layer"][1:]:
         fields = [t["field"] for t in layer["encoding"]["tooltip"]]
         assert "url" not in fields and all(len(f) < 40 for f in fields)
+
+
+def test_legend_sits_below_the_picture_and_its_gradient_is_visible():
+    """Regression: Streamlit's default autosize 'fit' squeezes the legend into the
+    chart height, so it was drawn over the picture; and the gradient inherited the
+    hover rectangles' near-zero opacity."""
+    d = _chart_dict(_result([0.0] * 6, 2, 3, (1008, 700)), (1008, 700))
+    assert d["autosize"] == {"type": "pad", "contains": "padding"}
+    legend = d["layer"][1]["encoding"]["color"]["legend"]
+    assert legend["gradientOpacity"] == 1
+    assert d["layer"][0]["mark"]["height"] == d["height"]  # picture fills exactly the plot area

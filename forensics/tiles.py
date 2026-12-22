@@ -192,7 +192,7 @@ def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeR
                         scale=alt.Scale(domain=[0, 1], range=legend_colours()),
                         legend=alt.Legend(orient="bottom", direction="horizontal", values=LEGEND_VALUES,
                                           format=".2f", gradientLength=width, gradientThickness=14,
-                                          titleOrient="top", titleAnchor="start")),
+                                          gradientOpacity=1, titleOrient="top", titleAnchor="start")),
         tooltip=[alt.Tooltip("Tile:Q"), alt.Tooltip("Row:Q"), alt.Tooltip("Column:Q"),
                  alt.Tooltip("Probability:Q", format=".4f"), alt.Tooltip("Logit:Q", format=".4f"),
                  alt.Tooltip("Box (px):N")],
@@ -201,5 +201,8 @@ def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeR
     if strip_rows:
         layers.append(alt.Chart(pd.DataFrame(strip_rows)).mark_rect(opacity=HOVER_OPACITY, color="#808080").encode(
             **position(), tooltip=[alt.Tooltip("Area:N"), alt.Tooltip("Size:N")]))
-    return (alt.layer(*layers).properties(width=width, height=height)
+    # autosize "pad": the legend is added below the plot area. Streamlit's default
+    # ("fit") would squeeze it into `height` and draw it over the picture.
+    return (alt.layer(*layers)
+            .properties(width=width, height=height, autosize=alt.AutoSizeParams(type="pad", contains="padding"))
             .configure_view(stroke=None).configure_legend(labelFontSize=12, titleFontSize=12))
