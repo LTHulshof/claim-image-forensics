@@ -256,7 +256,8 @@ def test_single_view_renders_chart_with_legend_and_tile_tooltips(app, no_network
     assert not app.exception and no_network == []
     (spec,) = _probe_chart_specs(app)
     legend = spec["layer"][1]["encoding"]["color"]["legend"]
-    assert legend["orient"] == "right" and legend["values"] == [0, 0.25, 0.5, 0.75, 1]
+    assert legend["orient"] == "bottom" and legend["direction"] == "horizontal"
+    assert legend["values"] == [0, 0.25, 0.5, 0.75, 1]
     assert _tooltip_fields(spec) == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
     assert "Hover over a tile" in " ".join(c.value for c in app.caption)
     app.slider(key="single_probe_opacity").set_value(80).run()

@@ -199,10 +199,11 @@ def _layer_data(d, i):
     return d["datasets"][d["layer"][i]["data"]["name"]]
 
 
-def test_legend_on_the_right_with_ticks_and_map_colours():
+def test_legend_underneath_horizontal_with_ticks_and_map_colours():
     d = _chart_dict(_result([0.0] * 6, 2, 3, (1008, 700)), (1008, 700))
     colour = d["layer"][1]["encoding"]["color"]
-    assert colour["legend"]["orient"] == "right"
+    assert colour["legend"]["orient"] == "bottom" and colour["legend"]["direction"] == "horizontal"
+    assert colour["legend"]["gradientLength"] == d["width"]  # spans the full image width
     assert colour["legend"]["values"] == [0, 0.25, 0.5, 0.75, 1]
     assert colour["scale"]["domain"] == [0, 1]
     expected = overlay.colorize(np.linspace(0, 1, 11, dtype=np.float32).reshape(1, -1))[0]

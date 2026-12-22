@@ -92,7 +92,7 @@ Tile scores are **not validated** as a localisation signal. In our first measure
 **Tile map:**
 - Each tile is coloured by its probability, and its opacity follows the probability, so low tiles leave the photo unchanged.
 - Thin grey lines show the grid, and a slider sets the strength.
-- A colour legend on the right gives the probability scale (0, 0.25, 0.5, 0.75, 1). Its colours are at full strength; on the photo, lower probabilities are drawn more transparently.
+- A horizontal colour legend underneath the map gives the probability scale (0, 0.25, 0.5, 0.75, 1). Its colours are at full strength; on the photo, lower probabilities are drawn more transparently.
 - **Hover** over a tile to see its exact probability, plus tile number, row, column, logit and pixel box. Over a hatched strip, the tooltip says *Not analysed*.
 - A table under *All tiles* lists every tile.
 
