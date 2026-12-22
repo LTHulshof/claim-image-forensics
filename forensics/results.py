@@ -1,6 +1,7 @@
 """Result types shared by the detectors, the UI and the CSV export."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -17,11 +18,51 @@ class RunInfo:
 
 @dataclass
 class ProbeResult:
-    score: float          # P(AI-generated), 0-1
+    score: float          # P(AI-generated), 0-1 (upstream: sigmoid of the mean tile logit)
     logit: float          # mean patch logit
     label: str            # "AI-generated" / "real" at threshold 0.5
     n_patches: int
     run: RunInfo
+    # Per-tile logits in upstream unfold order (row-major) and the tile geometry.
+    tile_logits: list[float] = field(default_factory=list)
+    tile_rows: int = 0
+    tile_cols: int = 0
+    tile_size: int = 336
+    padded: bool = False                       # image repeated to fill a tile (no tile map)
+    image_size: tuple[int, int] = (0, 0)       # original (width, height)
+
+    @property
+    def tile_scores(self) -> list[float]:
+        return [_sigmoid(v) for v in self.tile_logits]
+
+    @property
+    def max_tile_score(self) -> float:
+        """Highest tile AI probability: sigmoid of the maximum tile logit (our addition)."""
+        return _sigmoid(max(self.tile_logits)) if self.tile_logits else 0.0
+
+    @property
+    def tiles_over_05(self) -> int:
+        return sum(1 for v in self.tile_logits if _sigmoid(v) > THRESHOLD)
+
+    @property
+    def unanalysed_px(self) -> tuple[int, int]:
+        """(bottom rows, right columns) of the original image outside every tile."""
+        width, height = self.image_size
+        return (max(0, height - self.tile_rows * self.tile_size),
+                max(0, width - self.tile_cols * self.tile_size))
+
+    @property
+    def unanalysed_pct(self) -> float:
+        width, height = self.image_size
+        if not width or not height:
+            return 0.0
+        bottom, right = self.unanalysed_px
+        covered = (width - right) * (height - bottom)
+        return (1 - covered / (width * height)) * 100.0
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
 
 
 @dataclass(frozen=True)

@@ -53,6 +53,18 @@ def preprocess(image: Image.Image, crop_size: int = CROP_SIZE) -> torch.Tensor:
     return patches.permute(1, 2, 0, 3, 4).contiguous().view(-1, c, crop_size, crop_size)
 
 
+def tile_grid(width: int, height: int, crop_size: int = CROP_SIZE) -> tuple[int, int, bool]:
+    """(rows, cols, padded) of the tiles preprocess() produces, from the image size alone.
+
+    Mirrors pad_image_repeat (repeat only when a side is under crop_size) and
+    the non-overlapping unfold, which drops any remainder.
+    """
+    padded = width < crop_size or height < crop_size
+    reps_w = max(1, (crop_size + width - 1) // width) if padded else 1
+    reps_h = max(1, (crop_size + height - 1) // height) if padded else 1
+    return (height * reps_h) // crop_size, (width * reps_w) // crop_size, padded
+
+
 def aggregate(logits: torch.Tensor) -> tuple[float, float]:
     """Mean patch logit -> (logit, sigmoid score). No patches -> logit 0, as upstream."""
     if logits.numel() == 0:
@@ -137,9 +149,14 @@ class ProbeDetector:
             logits = self.patch_logits(patches)
             runtime.sync(self.device)
         logit, score = aggregate(logits)
+        rows, cols, padded = tile_grid(*image.size)
+        if rows * cols != patches.shape[0]:
+            raise RuntimeError(f"tile grid {rows}x{cols} does not match {patches.shape[0]} patches")
         return ProbeResult(
             score=score, logit=logit,
             label="AI-generated" if score > THRESHOLD else "real",
             n_patches=int(patches.shape[0]),
             run=RunInfo(timer.seconds, self.device, self.dtype.name, mem.peak_mb, mem.source),
+            tile_logits=[float(v) for v in logits], tile_rows=rows, tile_cols=cols,
+            tile_size=CROP_SIZE, padded=padded, image_size=image.size,
         )
