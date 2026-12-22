@@ -246,39 +246,56 @@ def test_legend_underneath_horizontal_with_ticks_and_map_colours():
     assert colour["scale"]["range"] == ["#{:02x}{:02x}{:02x}".format(*rgb) for rgb in expected]
 
 
-def test_tile_and_strip_targets_match_the_tile_table():
-    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+TOOLTIP_FIELDS = ["Probability", "Tiles", "Box (px)"]
+
+
+def test_hover_cell_in_an_overlap_lists_every_covering_tile_and_its_max():
+    # 1008 x 700: bottom edge tiles (y 364-700) overlap regular row 2 (y 336-672)
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700), edges=[3.0, -3.0, 0.5])
     d = _chart_dict(result, (1008, 700))
-    targets = _layer_data(d, 1)
-    assert len(targets) == 6
-    table = {row["tile"]: row for row in tiles.tile_table(result)}
-    for t in targets:
-        row = table[t["Tile"]]
-        assert (t["Row"], t["Column"], t["Probability"], t["Logit"]) == \
-            (row["row"], row["col"], row["probability"], row["logit"])
-        assert t["Box (px)"] == f"x {row['x0']}–{row['x1']}, y {row['y0']}–{row['y1']}"
-    tooltip = [f["field"] for f in d["layer"][1]["encoding"]["tooltip"]]
-    assert tooltip == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
-    (strip,) = _layer_data(d, 2)
-    assert strip["Area"] == tiles.NOT_ANALYSED and strip["Size"] == "bottom 28 px of the photo"
+    cells = _layer_data(d, 1)
+    p = lambda v: 1 / (1 + math.exp(-v))  # noqa: E731
+    (overlap,) = [c for c in cells if c["Box (px)"] == "x 0–336, y 364–672"]
+    assert overlap["Probability"] == round(p(3.0), 4)
+    assert overlap["Tiles"] == f"#7 bottom edge {p(3.0):.4f} | #4 regular {p(1.0):.4f}"
+    assert overlap["Covering tiles"] == 2
+    (only_regular,) = [c for c in cells if c["Box (px)"] == "x 336–672, y 336–364"]
+    assert only_regular["Tiles"] == f"#5 regular {p(-1.0):.4f}"
+    (only_edge,) = [c for c in cells if c["Box (px)"] == "x 672–1008, y 672–700"]
+    assert only_edge["Tiles"] == f"#9 bottom edge {p(0.5):.4f}"
+    assert [f["field"] for f in d["layer"][1]["encoding"]["tooltip"]] == TOOLTIP_FIELDS
+    assert len(d["layer"]) == 2                                            # nothing left unanalysed
 
 
-@pytest.mark.parametrize("show", [True, False])
-def test_large_photo_strip_targets_regardless_of_toggle(show):
-    result = _result([0.0] * 117, 9, 13, (4386, 3272))
-    d = _chart_dict(result, (4386, 3272), show_outside_upstream=show)
-    sizes = sorted(s["Size"] for s in _layer_data(d, 2))
-    assert sizes == ["bottom 248 px of the photo", "right 18 px of the photo"]
+def test_hover_cells_match_the_heatmap_and_tile_the_map_exactly():
+    result = _result([0.0] * 12, 3, 4, (1600, 1200), edges=[float(v) for v in range(-4, 4)])
+    cells, gaps = tiles.hover_targets(result, (1600, 1200))
+    assert gaps == []
+    painted = np.zeros((1200, 1600), dtype=int)
+    heat = tiles.max_heatmap(result, (1600, 1200))
+    for c in cells:
+        painted[c["cy0"]:c["cy1"], c["cx0"]:c["cx1"]] += 1
+        block = heat[c["cy0"]:c["cy1"], c["cx0"]:c["cx1"]]
+        assert np.allclose(block, c["Probability"], atol=5e-5)            # cell value == its heatmap max
+    assert (painted == 1).all()                                            # no gaps, no overlaps
+
+
+def test_results_without_edge_tiles_still_show_the_gaps():
+    result = _result([0.0] * 6, 2, 3, (1008, 700))
+    cells, gaps = tiles.hover_targets(result, (1008, 700))
+    assert len(cells) == 6
+    assert [(g["Area"], g["Box (px)"]) for g in gaps] == [(tiles.NOT_ANALYSED, f"x {a}–{b}, y 672–700")
+                                                           for a, b in ((0, 336), (336, 672), (672, 1008))]
 
 
 def test_preview_targets_are_scaled_with_same_values():
-    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700), edges=[1.0, 2.0, 3.0])
     full = _layer_data(_chart_dict(result, (1008, 700)), 1)
     preview = _layer_data(_chart_dict(result, (504, 350)), 1)
     strip = lambda rows: [{k: v for k, v in r.items() if not k.startswith("c")} for r in rows]  # noqa: E731
     assert strip(full) == strip(preview)
     assert max(t["cx1"] for t in preview) == 504 and max(t["cx1"] for t in full) == 900
-    second = next(t for t in preview if t["Tile"] == 2)
+    second = next(t for t in preview if t["Box (px)"] == "x 336–672, y 0–336")
     assert (second["cx0"], second["cx1"]) == (168, 336)
 
 

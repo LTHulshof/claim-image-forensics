@@ -165,33 +165,45 @@ def legend_colours(stops: int = LEGEND_STOPS) -> list[str]:
     return ["#{:02x}{:02x}{:02x}".format(*rgb) for rgb in overlay.colorize(values)[0]]
 
 
-def hover_targets(result: ProbeResult, size: tuple[int, int]) -> tuple[list[dict], list[dict]]:
-    """(tile targets, unanalysed-strip targets) with boxes in chart pixels of `size`.
+KIND_LABELS = {"regular": "regular", "right": "right edge", "bottom": "bottom edge", "corner": "corner edge"}
 
-    Tile values come from tile_table, so hover and table always agree; tile
-    edges are computed as in tile_overlay so targets line up with the drawn grid.
+
+def _cell_edges(values: set[int], limit: int) -> list[int]:
+    return sorted(v for v in values | {0, limit} if 0 <= v <= limit)
+
+
+def hover_targets(result: ProbeResult, size: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+    """(cells, gaps) with boxes in chart pixels of `size`.
+
+    The photo is split into cells along every tile boundary (regular and edge),
+    in original pixels, so each cell is covered by a fixed set of tiles. A cell's
+    value is the maximum probability of those tiles, as in max_heatmap, and its
+    "Tiles" text lists each one with number, kind and probability (values as in
+    tile_table). Gaps are cells no tile covers: only results without edge tiles.
     """
     width, height = size
-    xs = _edges(result.tile_cols, result.tile_size, width / result.image_size[0], width)
-    ys = _edges(result.tile_rows, result.tile_size, height / result.image_size[1], height)
-    tile_targets = []
-    for row in sorted(tile_table(result), key=lambda r: r["tile"]):
-        r, c = row["row"] - 1, row["col"] - 1
-        tile_targets.append({
-            "cx0": xs[c], "cx1": xs[c + 1], "cy0": ys[r], "cy1": ys[r + 1],
-            "Tile": row["tile"], "Row": row["row"], "Column": row["col"],
-            "Probability": row["probability"], "Logit": row["logit"],
-            "Box (px)": f"x {row['x0']}–{row['x1']}, y {row['y0']}–{row['y1']}",
-        })
-    bottom, right = result.unanalysed_px
-    strips = []
-    if bottom:
-        strips.append({"cx0": 0, "cx1": width, "cy0": ys[-1], "cy1": height,
-                       "Area": NOT_ANALYSED, "Size": f"bottom {bottom} px of the photo"})
-    if right:
-        strips.append({"cx0": xs[-1], "cx1": width, "cy0": 0, "cy1": ys[-1],
-                       "Area": NOT_ANALYSED, "Size": f"right {right} px of the photo"})
-    return tile_targets, strips
+    img_w, img_h = result.image_size
+    sx, sy = width / img_w, height / img_h
+    boxes = display_tiles(result, size)
+    xs = _cell_edges({min(img_w, v) for t in boxes for v in (t["x0"], t["x1"])}, img_w)
+    ys = _cell_edges({min(img_h, v) for t in boxes for v in (t["y0"], t["y1"])}, img_h)
+    cells, gaps = [], []
+    for y0, y1 in zip(ys, ys[1:]):
+        for x0, x1 in zip(xs, xs[1:]):
+            box = {"cx0": min(width, round(x0 * sx)), "cx1": min(width, round(x1 * sx)),
+                   "cy0": min(height, round(y0 * sy)), "cy1": min(height, round(y1 * sy)),
+                   "Box (px)": f"x {x0}–{x1}, y {y0}–{y1}"}
+            if box["cx0"] == box["cx1"] or box["cy0"] == box["cy1"]:
+                continue   # thinner than a display pixel in a preview
+            covering = sorted((t for t in boxes if t["x0"] <= x0 and x1 <= t["x1"] and t["y0"] <= y0 and y1 <= t["y1"]),
+                              key=lambda t: (-t["p"], t["n"]))
+            if not covering:
+                gaps.append({**box, "Area": NOT_ANALYSED})
+                continue
+            cells.append({**box, "Probability": round(covering[0]["p"], 4),
+                          "Tiles": " | ".join(f"#{t['n']} {KIND_LABELS[t['kind']]} {t['p']:.4f}" for t in covering),
+                          "Covering tiles": len(covering)})
+    return cells, gaps
 
 
 def _data_uri(image: Image.Image) -> str:
@@ -239,14 +251,14 @@ def tile_chart(base: Image.Image, original_size: tuple[int, int], result: ProbeR
                         legend=alt.Legend(orient="bottom", direction="horizontal", values=LEGEND_VALUES,
                                           format=".2f", gradientLength=width, gradientThickness=14,
                                           gradientOpacity=1, titleOrient="top", titleAnchor="start")),
-        tooltip=[alt.Tooltip("Tile:Q"), alt.Tooltip("Row:Q"), alt.Tooltip("Column:Q"),
-                 alt.Tooltip("Probability:Q", format=".4f"), alt.Tooltip("Logit:Q", format=".4f"),
+        tooltip=[alt.Tooltip("Probability:Q", title="AI probability (max)", format=".4f"),
+                 alt.Tooltip("Tiles:N", title="Covering tiles (#, kind, probability)"),
                  alt.Tooltip("Box (px):N")],
     )
     layers = [background, tiles_layer]
     if strip_rows:
         layers.append(alt.Chart(pd.DataFrame(strip_rows)).mark_rect(opacity=HOVER_OPACITY, color="#808080").encode(
-            **position(), tooltip=[alt.Tooltip("Area:N"), alt.Tooltip("Size:N")]))
+            **position(), tooltip=[alt.Tooltip("Area:N"), alt.Tooltip("Box (px):N")]))
     # autosize "pad": the legend is added below the plot area. Streamlit's default
     # ("fit") would squeeze it into `height` and draw it over the picture.
     return (alt.layer(*layers)

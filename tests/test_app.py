@@ -259,7 +259,7 @@ def test_single_view_renders_chart_with_legend_and_tile_tooltips(app, no_network
     assert legend["orient"] == "bottom" and legend["direction"] == "horizontal"
     assert spec["autosize"]["type"] == "pad"  # Streamlit keeps our sizing: legend below, not over, the photo
     assert legend["values"] == [0, 0.25, 0.5, 0.75, 1]
-    assert _tooltip_fields(spec) == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
+    assert _tooltip_fields(spec) == ["Probability", "Tiles", "Box (px)"]
     assert "Hover over a tile" in " ".join(c.value for c in app.caption)
     app.slider(key="single_probe_opacity").set_value(80).run()
     app.toggle(key="single_probe_unanalysed").set_value(False).run()
@@ -276,7 +276,7 @@ def test_batch_chart_has_same_tooltip_values_as_single(app):
     app.run()
     assert not app.exception
     (batch_spec,) = _probe_chart_specs(app)
-    assert _tooltip_fields(batch_spec) == ["Tile", "Row", "Column", "Probability", "Logit", "Box (px)"]
+    assert _tooltip_fields(batch_spec) == ["Probability", "Tiles", "Box (px)"]
     _run_probe(app, png)
     single_spec, batch_again = _probe_chart_specs(app)
     assert stubs.PREDICT_CALLS["n"] == 2
