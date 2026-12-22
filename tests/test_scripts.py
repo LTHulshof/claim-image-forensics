@@ -54,6 +54,11 @@ def test_requirements_are_exactly_pinned():
     assert all("==" in r for r in reqs), [r for r in reqs if "==" not in r]
 
 
+def test_altair_is_pinned_for_the_tile_chart():
+    lines = (REPO / "requirements.txt").read_text().splitlines()
+    assert "altair==6.4.0" in lines
+
+
 def test_streamlit_config_is_local_and_without_usage_stats():
     config = (REPO / ".streamlit" / "config.toml").read_text()
     assert 'address = "127.0.0.1"' in config
