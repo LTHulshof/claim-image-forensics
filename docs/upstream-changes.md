@@ -35,6 +35,34 @@ Method preserved, at `evaluate_dino.py` defaults:
 | EXIF orientation applied when decoding (both adapters) | Smartphone photos; this is the only preprocessing added beyond upstream. Upstream ignores EXIF, so for a photo with an orientation tag the input differs from upstream. The parity images carry no orientation tag. |
 | Not used: `EvaluateDataset` sampling (`fake_equal_real`), labels taken from paths, dataset metrics | Dataset evaluation is done in `evaluation/`. |
 
+**Dropped remainder.** Upstream's non-overlapping `unfold` drops every pixel after the last full 336 px tile: up to 335 px at the bottom and right. We keep this, because adding tiles would change the method. The app now marks these strips and reports their share (`probe_unanalysed_pct`).
+- A 4386 × 3272 photo loses the bottom 248 px and the right 18 px (8.0%).
+- A 608 × 608 image keeps one tile, so about 70% of it is not analysed.
+- An image needs a side under 336 px to be repeat-padded. If only one side is short, the other side can still have a remainder.
+
+**Tile scores (probe-tiles, our addition).** `predict()` keeps the tile logits it already computed, in `unfold` order, with the tile grid. The score, logit and label still come from `aggregate()`. On the 20-image parity set they are bit-identical to before the change (CPU, FP32, `OMP_NUM_THREADS=4`; `scripts/record_probe_baseline.py`, `tests/test_baseline_probe.py`), and the upstream parity test still passes. The highest tile AI probability, tiles > 0.5 and the tile map are reported next to the upstream score; upstream defines none of them.
+
+**Measurement (2026-12-22, MPS, FP32; `scripts/measure_probe_tiles.py`).** The sample is very small, so read these as indications, not validation.
+
+| Set | Result |
+|---|---|
+| 4 genuine car photos, full resolution (1918–4825 px) | Image score ≤ 0.04 on all four. Highest tile 0.012, **0.984, 0.767, 0.608**: 3 of 4 genuine photos have tiles above 0.5 (4, 4 and 2 tiles). |
+| 3 genuine photos with a thin strip of copied AI-generated pixels (3–6 × 140–260 px, ground-truth mask) | The tile containing the strip scores 0.0001, 0.147 and 0.0011, ranking 21/25, 8/117 and 10/12. It is never the highest tile, never above 0.5, and the image score stays ≤ 0.04. |
+| 16 upstream DinoLizer examples (DinoLizer's predicted region as a proxy for the edit; 512–1152 px) | Image score > 0.5 on 1 of 16. |
+
+Details for the 16 upstream examples:
+- **Single-tile images (6, all 608–640 px):** 30–98% of the edited pixels lie outside that one tile.
+- **Edits outside every tile (1 image):** the whole edit is in the unanalysed strips.
+- **Multi-tile images with the edit inside tiles (9):**
+  - the edited tile is the highest tile in 5 of the 9;
+  - it scores above 0.5 in 4 of the 9, and all 4 have an image score below 0.5 (for example 0.9998 against an image score of 0.0023).
+
+Conclusions:
+- The highest tile can reveal an object-sized edit that the mean hides.
+- At the same time, it is at least as high on genuine full-resolution photos, and it did not react to thin scratch-like strips.
+- It therefore stays a secondary indicator, labelled as not validated. Promoting it would need a proper labelled dataset (genuine photos plus real AI-edited claim-like photos with masks).
+- The large unanalysed share for 336–671 px images is a structural limit of the upstream method.
+
 ## DinoLizer (`forensics/dinolizer.py`)
 
 Method preserved:
