@@ -168,3 +168,60 @@ def test_padded_image_uses_repeat_padding_and_covers_every_original_pixel():
     assert _kinds(tiles) == {"regular": 2, "right": 2, "bottom": 1, "corner": 1}
     assert all(x + 336 <= 600 and y + 336 <= 700 for x, y, _ in tiles)
     assert probe.coverage_mask(width, height, tiles).all()
+
+
+class _CountingModel(MeanPixelModel):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def forward(self, x):
+        self.calls.append(x.shape[0])
+        return super().forward(x)
+
+
+def test_score_uses_only_the_regular_tiles_and_edge_tiles_share_the_pass():
+    img = _image(1100, 800, seed=4)  # 2x3 regular, remainder on both sides
+    model = _CountingModel()
+    result = probe.ProbeDetector(model=model, patch_batch_size=4).predict(img)
+    with torch.no_grad():
+        regular_only = model(probe.preprocess(img)).squeeze(-1)
+    assert result.n_patches == 6
+    assert result.tile_logits == [float(v) for v in regular_only]
+    assert (result.logit, result.score) == probe.aggregate(regular_only)
+    assert [k for _, _, k in result.edge_boxes] == ["right", "right", "bottom", "bottom", "bottom", "corner"]
+    assert len(result.edge_logits) == 6
+    # regular tiles batched as in a regular-only run, then the edge tiles; nothing twice
+    assert model.calls[:-1] == [4, 2, 4, 2]
+
+
+def test_edge_patches_are_the_original_pixels_at_the_edge():
+    img = _image(1100, 800, seed=5)
+    tensor = probe.normalised(img)
+    edges = probe.edge_tiles(*img.size)
+    patches = probe.edge_patches(tensor, edges)
+    assert torch.equal(patches[0], tensor[:, 0:336, 764:1100])            # right, row 0
+    assert torch.equal(patches[-1], tensor[:, 464:800, 764:1100])         # corner
+    assert torch.equal(probe.preprocess(img), probe.regular_patches(tensor))
+
+
+def test_result_metrics_cover_regular_and_edge_tiles():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 700, seed=6))
+    result.tile_logits = [-3.0] * 6
+    result.edge_logits = [-2.0, 4.0, -1.0]
+    assert result.max_local_score == pytest.approx(1 / (1 + math.exp(-4.0)))
+    assert result.max_tile_score == result.max_local_score
+    assert (result.tiles_over_05_regular, result.tiles_over_05_edge, result.tiles_over_05) == (0, 1, 1)
+    assert result.coverage_pct == pytest.approx(100.0)
+    assert result.unanalysed_pct == pytest.approx(100 * 28 / 700)
+
+
+def test_exact_multiple_has_no_edge_tiles():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
+    assert result.edge_boxes == [] and result.edge_logits == [] and result.coverage_pct == 100.0
+
+
+def test_padded_image_gets_edge_tiles_and_full_coverage():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(300, 700, seed=7))
+    assert result.padded and result.n_patches == 2
+    assert len(result.edge_boxes) == 4 and result.coverage_pct == 100.0
