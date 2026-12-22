@@ -98,3 +98,85 @@ def test_score_and_logit_unchanged_by_tile_fields():
     logit, score = probe.aggregate(det.patch_logits(probe.preprocess(image)))
     assert (result.logit, result.score) == (logit, score)
     assert result.n_patches == len(result.tile_logits)
+
+
+# --- overlay rendering (R4, R5, R6, R7) -------------------------------------
+
+from forensics import overlay, tiles  # noqa: E402
+
+LOGIT_ZERO_PROB = -60.0   # sigmoid(-60) == 0.0 in float32
+
+
+def _photo(w, h, seed=0):
+    return Image.fromarray(np.random.default_rng(seed).integers(0, 256, (h, w, 3), dtype=np.uint8))
+
+
+@pytest.mark.parametrize("opacity", [0.0, 0.4, 1.0])
+def test_probability_zero_tile_interior_is_unchanged(opacity):
+    img = _photo(1008, 672)
+    result = _result([LOGIT_ZERO_PROB] * 6, 2, 3, img.size)
+    out = np.asarray(tiles.tile_overlay(img, img.size, result, opacity))
+    ref = np.asarray(img)
+    assert np.array_equal(out[2:334, 2:334], ref[2:334, 2:334])
+    if opacity == 0.0:
+        assert np.array_equal(out, ref)
+
+
+def test_tile_alpha_follows_opacity_times_probability():
+    img = Image.new("RGB", (672, 336), (0, 0, 0))
+    result = _result([0.0, 3.0], 1, 2, img.size)   # p = 0.5 and ~0.953
+    out = np.asarray(tiles.tile_overlay(img, img.size, result, 0.8)).astype(float)
+    for col, p in enumerate(result.tile_scores):
+        colour = overlay.colorize(np.array([[p]], dtype=np.float32))[0, 0]
+        assert np.allclose(out[150, 150 + col * 336], np.rint(colour * 0.8 * p), atol=1)
+
+
+def test_large_photo_strips_hatched_only_with_toggle():
+    w, h = 4386 // 4, 3272 // 4                    # preview at a quarter of the original
+    base = Image.new("RGB", (w, h), (200, 200, 200))
+    result = _result([LOGIT_ZERO_PROB] * 117, 9, 13, (4386, 3272))
+    covered_x, covered_y = round(13 * 336 / 4), round(9 * 336 / 4)
+    on = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5, show_unanalysed=True))
+    off = np.asarray(tiles.tile_overlay(base, (4386, 3272), result, 0.5, show_unanalysed=False))
+    assert (on[covered_y + 2:, :covered_x - 2] != 200).all(axis=-1).all()    # bottom strip washed
+    assert (on[:covered_y - 2, covered_x + 1:] != 200).all(axis=-1).all()    # right strip washed
+    assert (on[42:covered_y:84, 42:covered_x:84] == 200).all()                # tile centres untouched (p = 0)
+    assert (off[covered_y + 2:, :] == 200).all() and (off[:, covered_x + 1:] == 200).all()
+    assert tiles.unanalysed_caption(result) == \
+        f"bottom 248 px, right 18 px not analysed ({result.unanalysed_pct:.1f}% of the image)."
+
+
+def test_preview_scaling_places_tile_boundaries():
+    base = Image.new("RGB", (504, 336), (0, 0, 0))   # half of 1008 x 672
+    result = _result([LOGIT_ZERO_PROB, 5.0, LOGIT_ZERO_PROB, LOGIT_ZERO_PROB, LOGIT_ZERO_PROB, LOGIT_ZERO_PROB],
+                     2, 3, (1008, 672))
+    out = np.asarray(tiles.tile_overlay(base, (1008, 672), result, 1.0)).astype(int)
+    hot = out.sum(axis=-1) > 0
+    ys, xs = np.nonzero(hot[1:-1, 1:-1] & ~np.isin(np.arange(1, 503), [168, 336])[None, :]
+                        & ~np.isin(np.arange(1, 335), [168])[:, None])
+    assert xs.min() + 1 >= 168 and xs.max() + 1 < 336 and ys.max() + 1 < 168
+
+
+def test_padded_image_has_no_map():
+    img = _photo(300, 200)
+    result = probe_stub().predict(img)
+    assert tiles.tile_overlay(img, img.size, result, 0.5) is None
+
+
+def test_tile_table_lists_every_tile_highest_first():
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700))
+    table = tiles.tile_table(result)
+    assert len(table) == 6
+    assert [row["tile"] for row in table] == [2, 6, 4, 1, 5, 3]
+    assert table[0] == {"tile": 2, "row": 1, "col": 2, "x0": 336, "y0": 0, "x1": 672, "y1": 336,
+                        "logit": 4.0, "probability": round(1 / (1 + math.exp(-4)), 4)}
+
+
+def test_caption_when_everything_is_covered():
+    assert tiles.unanalysed_caption(_result([0.0] * 2, 2, 1, (336, 672))) == "Every pixel is inside a tile."
+
+
+def test_invalid_opacity():
+    img = _photo(336, 336)
+    with pytest.raises(ValueError):
+        tiles.tile_overlay(img, img.size, _result([0.0], 1, 1, img.size), 1.5)
