@@ -75,3 +75,168 @@ def test_missing_labels_csv_explains_what_to_run(tmp_path):
 
 def test_results_folder_is_gitignored():
     assert subprocess.run(["git", "check-ignore", "-q", "results/benchmark-x/results.json"], cwd=REPO).returncode == 0
+
+
+# --- decoding, runner, resume ------------------------------------------------
+
+import io  # noqa: E402
+
+import pandas as pd  # noqa: E402
+
+from forensics import images  # noqa: E402
+from stubs import dinolizer_stub, probe_stub  # noqa: E402
+
+
+@pytest.mark.parametrize("fmt", ["TIFF", "WEBP", "GIF"])
+def test_extra_formats_decode_to_the_same_rgb_pixels_and_the_app_still_refuses_them(tmp_path, fmt):
+    arr = np.random.default_rng(0).integers(0, 256, (24, 32, 3), dtype=np.uint8)
+    path = tmp_path / f"x.{fmt.lower()}"
+    Image.fromarray(arr).save(path, format=fmt, **({"lossless": True} if fmt == "WEBP" else {}))
+    image, got = bm.load_benchmark_image(path)
+    assert got == fmt and image.mode == "RGB" and image.size == (32, 24)
+    assert np.array_equal(np.asarray(image), np.asarray(Image.open(path).convert("RGB")))
+    with pytest.raises(images.UnsupportedImage, match="unsupported format"):
+        images.load_image(path.read_bytes())
+
+
+def test_gif_uses_its_first_frame(tmp_path):
+    frames = [Image.new("RGB", (8, 8), c) for c in ((255, 0, 0), (0, 0, 255))]
+    frames[0].save(tmp_path / "a.gif", save_all=True, append_images=frames[1:])
+    image, _ = bm.load_benchmark_image(tmp_path / "a.gif")
+    assert image.getpixel((0, 0))[0] > 200
+
+
+def test_exif_orientation_is_applied(tmp_path):
+    exif = Image.Exif()
+    exif[0x0112] = 6                                           # rotate 90° on display
+    Image.new("RGB", (40, 20)).save(tmp_path / "r.jpg", exif=exif)
+    assert bm.load_benchmark_image(tmp_path / "r.jpg")[0].size == (20, 40)
+
+
+STUBS = {"probe": probe_stub, "dinolizer": dinolizer_stub}
+
+
+def _params(root, **kw):
+    p = {"root": str(root), "benchmarks": list(bm.ORDER), "models": ["probe", "dinolizer"], "limit": None,
+         "seed": 0, "threshold": 0.5, "device": "cpu", "dtype": "fp32", "image_batch_size": 2,
+         "probe_patch_batch_size": 8, "dinolizer_window_batch_size": 4}
+    return {**p, **kw}
+
+
+def _big_benchmark(root, **kw):
+    """Images large enough for both stub models (PROBE needs a 336 px tile, DinoLizer 504 px windows)."""
+    make_benchmark(root, **kw)
+    for path in (root / "images").rglob("*.*"):
+        img = Image.open(path).convert("RGB").resize((560, 520))
+        img.save(path, format=Image.open(path).format)
+    return root
+
+
+def test_default_run_scores_both_models_probe_first(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    summary = bm.evaluate(items, _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lambda *_: None)
+    pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
+    assert list(pred["model"].unique()) == ["probe", "dinolizer"]
+    assert len(pred) == 2 * len(items) and (pred["error"] == "").all()
+    assert list(summary) == ["probe", "dinolizer"] and list(summary["probe"]) == ["core", "reddit", "cf", "all"]
+    assert set(pred["format"]) == {"JPEG"}
+
+
+def test_models_option_runs_one_model(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    bm.evaluate(bm.read_labels(root), _params(root, models=["probe"]), lambda k: STUBS[k](), tmp_path / "out",
+                log=lambda *_: None)
+    assert set(bm.load_predictions(tmp_path / "out" / "predictions.csv")["model"]) == {"probe"}
+
+
+def test_decode_error_is_recorded_and_excluded(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    (root / "images" / "core" / "p-000000.jpg").write_bytes(b"not an image")
+    summary = bm.evaluate(bm.read_labels(root), _params(root, models=["probe"]), lambda k: STUBS[k](),
+                          tmp_path / "out", log=lambda *_: None)
+    pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
+    bad = pred[pred["file"] == "images/core/p-000000.jpg"].iloc[0]
+    assert bad["error"].startswith("decode:") and pd.isna(bad["score"])
+    assert summary["probe"]["core"]["counts"]["errors"] == 1
+    assert summary["probe"]["core"]["counts"]["scored"] == 7
+
+
+class _Interrupt(KeyboardInterrupt):
+    pass
+
+
+def test_resumed_run_skips_done_images_and_matches_an_uninterrupted_run(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    params = _params(root, models=["probe"])
+    full = bm.evaluate(items, params, lambda k: STUBS[k](), tmp_path / "full", log=lambda *_: None)
+
+    class Flaky:
+        def __init__(self):
+            self.inner, self.calls = probe_stub(), 0
+
+        def predict(self, image):
+            self.calls += 1
+            if self.calls == 6:
+                raise _Interrupt
+            return self.inner.predict(image)
+
+    with pytest.raises(_Interrupt):
+        bm.evaluate(items, params, lambda k: Flaky(), tmp_path / "part", log=lambda *_: None)
+    assert len(bm.load_predictions(tmp_path / "part" / "predictions.csv")) == 5
+    counter = {"n": 0}
+
+    def counting(_):
+        d = probe_stub()
+        original = d.predict
+        d.predict = lambda image: (counter.__setitem__("n", counter["n"] + 1), original(image))[1]
+        return d
+
+    resumed = bm.evaluate(items, params, counting, tmp_path / "part", resume=True, log=lambda *_: None)
+    assert counter["n"] == len(items) - 5
+
+    def without_cost(summary):        # time and memory differ between runs; everything else must not
+        return {m: {k: {f: v for f, v in g.items() if f not in ("time_mean_s", "time_p95_s", "peak_mem_mb")}
+                    for k, g in sets.items()} for m, sets in summary.items()}
+
+    assert without_cost(resumed) == without_cost(full)
+
+
+def test_resume_with_different_parameters_is_refused(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    bm.evaluate(items, _params(root, models=["probe"]), lambda k: STUBS[k](), tmp_path / "out", log=lambda *_: None)
+    with pytest.raises(bm.BenchmarkError, match="threshold 0.5 -> 0.7"):
+        bm.evaluate(items, _params(root, models=["probe"], threshold=0.7), lambda k: STUBS[k](), tmp_path / "out",
+                    resume=True, log=lambda *_: None)
+    with pytest.raises(bm.BenchmarkError, match="already has predictions"):
+        bm.evaluate(items, _params(root, models=["probe"]), lambda k: STUBS[k](), tmp_path / "out",
+                    log=lambda *_: None)
+
+
+def test_dry_run_scores_only_its_sample_and_writes_nothing(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    calls = {"n": 0}
+
+    def factory(key):
+        d = STUBS[key]()
+        original = d.predict
+        d.predict = lambda image: (calls.__setitem__("n", calls["n"] + 1), original(image))[1]
+        return d
+
+    lines = []
+    eta = bm.dry_run(items, _params(root), factory, log=lines.append)
+    assert calls["n"] == 2 * bm.DRY_RUN_SAMPLE and set(eta) == {"probe", "dinolizer"}
+    assert "Estimated total" in lines[-1] and not (tmp_path / "out").exists()
+
+
+def test_parse_args_defaults_and_model_order():
+    args = bm.parse_args([])
+    assert args.models == ["probe", "dinolizer"] and args.limit is None and args.threshold == 0.5
+    assert bm.parse_args(["--models", "dinolizer,probe"]).models == ["probe", "dinolizer"]
+    params = bm.params_from(bm.parse_args(["--reddit", "--cf"]), "cpu")
+    assert params["benchmarks"] == ["reddit", "cf"]
+    with pytest.raises(SystemExit):
+        bm.parse_args(["--models", "smaug"])

@@ -9,13 +9,24 @@ licences are non-commercial: results are for internal research and evaluation.
 """
 from __future__ import annotations
 
+import argparse
 import csv
+import gc
+import json
+import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+from PIL import Image, ImageOps
 
+from evaluation import benchmark_metrics
 from forensics import REPO_ROOT
+from forensics.images import SUPPORTED_FORMATS
 
 ORDER = ("core", "reddit", "cf")
 DEFAULT_ROOT = REPO_ROOT
@@ -80,3 +91,267 @@ def select(items: list[Item], benchmarks: list[str] | None = None, limit: int | 
         out += group
     return out
 
+
+
+# --- decoding -----------------------------------------------------------------
+
+# The app accepts JPEG and PNG only; the benchmarks also contain TIFF, WebP and GIF
+# (plan question 1 = a). Decoded here for the benchmark only, like images.load_image.
+BENCHMARK_FORMATS = (*SUPPORTED_FORMATS, "TIFF", "WEBP", "GIF")
+
+
+def load_benchmark_image(path: Path) -> tuple[Image.Image, str]:
+    """(RGB image, source format): first frame, EXIF orientation applied, as images.load_image does."""
+    image = Image.open(path)
+    fmt = image.format
+    if fmt not in BENCHMARK_FORMATS:
+        raise ValueError(f"unsupported format {fmt}")
+    image.seek(0)
+    image.load()
+    return ImageOps.exif_transpose(image).convert("RGB"), fmt
+
+
+# --- scoring -----------------------------------------------------------------
+
+MODELS = ("probe", "dinolizer")
+SCORES: dict[str, Callable] = {
+    "probe": lambda result: result.score,           # upstream P(AI-generated)
+    "dinolizer": lambda result: result.max_score,   # highest local AI probability (image-level proxy)
+}
+PRED_COLUMNS = ["model", "benchmark", "file", "label", "generator", "format", "score", "prediction",
+                "error", "time_s", "peak_mem_mb"]
+PROGRESS_EVERY = 25
+# Parameters that must match to resume a run.
+RESUME_KEYS = ("root", "benchmarks", "models", "limit", "seed", "threshold", "device", "dtype",
+               "image_batch_size", "probe_patch_batch_size", "dinolizer_window_batch_size")
+
+
+def done_pairs(predictions: Path) -> set[tuple[str, str]]:
+    if not predictions.exists():
+        return set()
+    with predictions.open(newline="") as fh:
+        return {(r["model"], r["file"]) for r in csv.DictReader(fh)}
+
+
+def score_items(model: str, detector, items: list[Item], root: Path, threshold: float, predictions: Path,
+                image_batch_size: int = 1, log=print) -> None:
+    """Score every item not yet in `predictions` and append one row per image as it goes.
+
+    Images are decoded `image_batch_size` at a time and scored one by one.
+    """
+    skip = done_pairs(predictions)
+    todo = [i for i in items if (model, i.file) not in skip]
+    new_file = not predictions.exists()
+    start, done = time.perf_counter(), 0
+    with predictions.open("a", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=PRED_COLUMNS)
+        if new_file:
+            writer.writeheader()
+        for first in range(0, len(todo), image_batch_size):
+            chunk = todo[first:first + image_batch_size]
+            decoded = []
+            for item in chunk:
+                t0 = time.perf_counter()
+                try:
+                    decoded.append((item, *load_benchmark_image(root / item.file), None, t0))
+                except Exception as exc:  # noqa: BLE001 - recorded per image, the run continues
+                    decoded.append((item, None, "", f"decode: {exc}", t0))
+            for item, image, fmt, error, t0 in decoded:
+                row = {"model": model, "benchmark": item.benchmark, "file": item.file, "label": item.label,
+                       "generator": item.generator, "format": fmt, "score": "", "prediction": "",
+                       "error": error or "", "time_s": "", "peak_mem_mb": ""}
+                if image is not None:
+                    try:
+                        result = detector.predict(image)
+                        score = float(SCORES[model](result))
+                        row.update(score=score, prediction=int(score > threshold),
+                                   peak_mem_mb=result.run.peak_mem_mb if result.run else "")
+                    except Exception as exc:  # noqa: BLE001
+                        row["error"] = f"predict: {exc}"
+                row["time_s"] = round(time.perf_counter() - t0, 4)
+                writer.writerow(row)
+                fh.flush()
+                done += 1
+                if done % PROGRESS_EVERY == 0 or done == len(todo):
+                    rate = done / max(time.perf_counter() - start, 1e-9)
+                    eta = (len(todo) - done) / rate
+                    log(f"  {model} {item.benchmark}: {done}/{len(todo)}  {rate:.2f} img/s  ETA {eta / 60:.1f} min")
+    if skip:
+        log(f"  {model}: {len(items) - len(todo)} images already scored (resumed)")
+
+
+def load_predictions(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path, keep_default_na=False, dtype={"error": str, "format": str, "generator": str})
+    for col in ("score", "time_s", "peak_mem_mb"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def check_resume(out_dir: Path, params: dict) -> None:
+    saved = json.loads((out_dir / "run.json").read_text())["parameters"]
+    changed = [k for k in RESUME_KEYS if saved.get(k) != params.get(k)]
+    if changed:
+        raise BenchmarkError("cannot resume with different parameters: " +
+                             ", ".join(f"{k} {saved.get(k)!r} -> {params.get(k)!r}" for k in changed))
+
+
+def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], out_dir: Path,
+             resume: bool = False, log=print) -> dict:
+    """Score `items` with each model in turn (PROBE first), then summarise predictions.csv."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if resume:
+        check_resume(out_dir, params)
+    else:
+        if (out_dir / "predictions.csv").exists():
+            raise BenchmarkError(f"{out_dir} already has predictions: use --resume or another --out")
+        (out_dir / "run.json").write_text(json.dumps({"parameters": params}, indent=2))
+    root = Path(params["root"])
+    for model in params["models"]:
+        detector = factory(model)
+        log(f"== {model}: {len(items)} images")
+        score_items(model, detector, items, root, params["threshold"], out_dir / "predictions.csv",
+                    params["image_batch_size"], log)
+        del detector
+        gc.collect()
+    return benchmark_metrics.summarise(load_predictions(out_dir / "predictions.csv"), params["threshold"], ORDER)
+
+
+# --- command line ------------------------------------------------------------
+
+DRY_RUN_SAMPLE = 10
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="python -m evaluation.benchmark", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    for key, name in (("core", "OpenFake Core"), ("reddit", "OpenFake Reddit"), ("cf", "CommunityForensics")):
+        parser.add_argument(f"--{key}", action="store_true", help=f"evaluate {name} (default: all three)")
+    parser.add_argument("--models", default=",".join(MODELS), help="comma-separated: probe, dinolizer (default both)")
+    parser.add_argument("--limit", type=int, help="stratified sample of N images per benchmark (default all)")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--threshold", type=float, default=0.5, help="decision threshold (upstream: 0.5)")
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="folder with labels.csv and images/")
+    parser.add_argument("--out", type=Path, help="results folder (default results/benchmark-<UTC>)")
+    parser.add_argument("--resume", type=Path, metavar="DIR", help="continue an interrupted run in DIR")
+    parser.add_argument("--dry-run", action="store_true", help="show the selection and an ETA, then stop")
+    parser.add_argument("--device", choices=("auto", "mps", "cpu"), default="auto")
+    parser.add_argument("--dtype", choices=("fp32", "fp16"), default="fp32")
+    parser.add_argument("--image-batch-size", type=int, default=4, help="images decoded at a time")
+    parser.add_argument("--probe-patch-batch-size", type=int, default=8)
+    parser.add_argument("--dinolizer-window-batch-size", type=int, default=4)
+    args = parser.parse_args(argv)
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    unknown = [m for m in models if m not in MODELS]
+    if unknown or not models:
+        parser.error(f"--models: unknown {unknown}; choose from {', '.join(MODELS)}")
+    args.models = [m for m in MODELS if m in models]        # PROBE first
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
+    if not 0.0 <= args.threshold <= 1.0:
+        parser.error("--threshold must be between 0 and 1")
+    return args
+
+
+def params_from(args: argparse.Namespace, device: str) -> dict:
+    return {
+        "root": str(args.root.expanduser().resolve()),
+        "benchmarks": [b for b in ORDER if getattr(args, b)] or list(ORDER),
+        "models": args.models, "limit": args.limit, "seed": args.seed, "threshold": args.threshold,
+        "device": device, "dtype": args.dtype, "image_batch_size": args.image_batch_size,
+        "probe_patch_batch_size": args.probe_patch_batch_size,
+        "dinolizer_window_batch_size": args.dinolizer_window_batch_size,
+    }
+
+
+def describe(items: list[Item]) -> str:
+    lines = []
+    for key in ORDER:
+        part = [i for i in items if i.benchmark == key]
+        if part:
+            ai = sum(i.label for i in part)
+            lines.append(f"  {key:<7} {len(part):>6} images  ({len(part) - ai} real, {ai} AI)")
+    return "\n".join(lines)
+
+
+def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], log=print) -> dict[str, float]:
+    """Time a small seeded sample per model and estimate the full run; nothing is written."""
+    log(f"Selection ({len(items)} images):\n{describe(items)}")
+    rng = np.random.default_rng(params["seed"])
+    sample = [items[i] for i in sorted(rng.choice(len(items), min(DRY_RUN_SAMPLE, len(items)), replace=False))]
+    root, eta = Path(params["root"]), {}
+    for model in params["models"]:
+        detector = factory(model)
+        seconds = []
+        for item in sample:
+            t0 = time.perf_counter()
+            try:
+                detector.predict(load_benchmark_image(root / item.file)[0])
+            except Exception as exc:  # noqa: BLE001
+                log(f"  {model}: {item.file}: {exc}")
+            seconds.append(time.perf_counter() - t0)
+        eta[model] = float(np.mean(seconds)) * len(items)
+        log(f"  {model}: {np.mean(seconds):.2f} s/image on {len(sample)} images -> about {eta[model] / 3600:.1f} h")
+        del detector
+        gc.collect()
+    log(f"Estimated total: {sum(eta.values()) / 3600:.1f} h (dry run: nothing written)")
+    return eta
+
+
+def headline(summary: dict) -> str:
+    lines = [f"{'model':<10} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} {'AUC':>6} {'R@5%FPR':>8}"]
+
+    def f(v):
+        return "   n/a" if v is None else f"{v:6.3f}"
+
+    for model, sets in summary.items():
+        for name, g in sets.items():
+            lines.append(f"{model:<10} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} {f(g['precision'])} "
+                         f"{f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   {f(g['recall_at_fpr_5pct'])}")
+    return "\n".join(lines)
+
+
+def build_detector(key: str, params: dict):
+    from forensics.registry import Settings, build
+
+    settings = Settings(device=params["device"], dtype=params["dtype"],
+                        image_batch_size=params["image_batch_size"],
+                        probe_patch_batch_size=params["probe_patch_batch_size"],
+                        dinolizer_window_batch_size=params["dinolizer_window_batch_size"])
+    detector = build(key, settings).detector
+    if not detector.available:
+        raise BenchmarkError(f"{key} unavailable: {detector.unavailable_reason}")
+    return detector
+
+
+def main(argv: list[str] | None = None) -> int:
+    from forensics import gates, runtime
+
+    args = parse_args(argv)
+    runtime.go_offline()
+    try:
+        gates.require_for_source("public")           # public benchmark images: no customer data
+        params = params_from(args, runtime.select_device(args.device))
+        root = Path(params["root"])
+        items = select(read_labels(root), params["benchmarks"], args.limit, args.seed)
+        if not items:
+            raise BenchmarkError("no images selected")
+
+        def factory(key):
+            return build_detector(key, params)
+
+        if args.dry_run:
+            dry_run(items, params, factory)
+            return 0
+        out_dir = (args.resume or args.out or
+                   REPO_ROOT / "results" / f"benchmark-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
+        print(f"Selection ({len(items)} images) -> {out_dir}\n{describe(items)}")
+        summary = evaluate(items, params, factory, out_dir.expanduser(), resume=args.resume is not None)
+    except (BenchmarkError, gates.GateClosed) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(headline(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
