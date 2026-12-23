@@ -88,6 +88,7 @@ def evaluate_group(df: pd.DataFrame, threshold: float) -> dict:
         g: {"images": int(len(part)), "fpr": _div(int((part["score"] > threshold).sum()), len(part))}
         for g, part in ok[ok["label"] == 0].groupby("generator", sort=True)}
     times = ok["time_s"].to_numpy(dtype=float)
+    coverage = ok["coverage_pct"].dropna() if "coverage_pct" in ok else pd.Series(dtype=float)
     return {
         "counts": {"images": int(len(df)), "scored": int(len(ok)), "real": int((y == 0).sum()),
                    "ai": int((y == 1).sum()), "errors": int(errors.sum()), **c},
@@ -98,14 +99,25 @@ def evaluate_group(df: pd.DataFrame, threshold: float) -> dict:
         "time_mean_s": float(times.mean()) if len(times) else None,
         "time_p95_s": float(np.percentile(times, 95)) if len(times) else None,
         "peak_mem_mb": float(ok["peak_mem_mb"].max()) if len(ok) else None,
+        "coverage_mean_pct": float(coverage.mean()) if len(coverage) else None,
     }
 
 
-def summarise(predictions: pd.DataFrame, threshold: float, order: tuple[str, ...]) -> dict:
-    """{model: {benchmark: metrics, ..., "all": metrics}} with benchmarks in `order`."""
+def summarise(predictions: pd.DataFrame, threshold: float, order: tuple[str, ...],
+              aggregations: dict[str, tuple[str, ...]] | None = None) -> dict:
+    """{model: {aggregation: {benchmark: metrics, ..., "all": metrics}}} with benchmarks in `order`.
+
+    `aggregations` names each model's image scores (default: one, "score"). An
+    aggregation reads column `score_<name>` when the predictions have it, else `score`.
+    """
     out = {}
     for model, by_model in predictions.groupby("model", sort=False):
-        out[model] = {b: evaluate_group(by_model[by_model["benchmark"] == b], threshold)
-                      for b in order if (by_model["benchmark"] == b).any()}
-        out[model]["all"] = evaluate_group(by_model, threshold)
+        out[model] = {}
+        for agg in (aggregations or {}).get(model, ("score",)):
+            column = f"score_{agg}" if f"score_{agg}" in by_model else "score"
+            view = by_model.assign(score=by_model[column])
+            sets = {b: evaluate_group(view[view["benchmark"] == b], threshold)
+                    for b in order if (view["benchmark"] == b).any()}
+            sets["all"] = evaluate_group(view, threshold)
+            out[model][agg] = sets
     return out

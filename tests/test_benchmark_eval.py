@@ -140,7 +140,9 @@ def test_default_run_scores_both_models_probe_first(tmp_path):
     pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
     assert list(pred["model"].unique()) == ["probe", "dinolizer"]
     assert len(pred) == 2 * len(items) and (pred["error"] == "").all()
-    assert list(summary) == ["probe", "dinolizer"] and list(summary["probe"]) == ["core", "reddit", "cf", "all"]
+    assert list(summary) == ["probe", "dinolizer"]
+    assert list(summary["probe"]) == ["mean", "max_regular", "max_all"] and list(summary["dinolizer"]) == ["max"]
+    assert list(summary["probe"]["mean"]) == ["core", "reddit", "cf", "all"]
     assert set(pred["format"]) == {"JPEG"}
 
 
@@ -159,8 +161,9 @@ def test_decode_error_is_recorded_and_excluded(tmp_path):
     pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
     bad = pred[pred["file"] == "images/core/p-000000.jpg"].iloc[0]
     assert bad["error"].startswith("decode:") and pd.isna(bad["score"])
-    assert summary["probe"]["core"]["counts"]["errors"] == 1
-    assert summary["probe"]["core"]["counts"]["scored"] == 7
+    for agg in ("mean", "max_regular", "max_all"):
+        assert summary["probe"][agg]["core"]["counts"]["errors"] == 1
+        assert summary["probe"][agg]["core"]["counts"]["scored"] == 7
 
 
 class _Interrupt(KeyboardInterrupt):
@@ -198,8 +201,8 @@ def test_resumed_run_skips_done_images_and_matches_an_uninterrupted_run(tmp_path
     assert counter["n"] == len(items) - 5
 
     def without_cost(summary):        # time and memory differ between runs; everything else must not
-        return {m: {k: {f: v for f, v in g.items() if f not in ("time_mean_s", "time_p95_s", "peak_mem_mb")}
-                    for k, g in sets.items()} for m, sets in summary.items()}
+        return {m: {a: {k: {f: v for f, v in g.items() if f not in ("time_mean_s", "time_p95_s", "peak_mem_mb")}
+                        for k, g in sets.items()} for a, sets in aggs.items()} for m, aggs in summary.items()}
 
     assert without_cost(resumed) == without_cost(full)
 
@@ -263,7 +266,9 @@ def test_results_json_has_metrics_parameters_and_provenance(tmp_path):
     assert core["formats"] == {"JPEG": 4, "TIFF": 4} and core["parquet_files"] == ["datasets/core/p.parquet"]
     assert r["environment"]["git_commit"] and "torch" in r["environment"]["packages"]
     assert r["timing"]["duration_s"] >= 0 and "internal research" in r["notes"]["licence"]
-    assert set(r["metrics"]) == {"probe", "dinolizer"} and list(r["metrics"]["probe"]) == ["core", "cf", "all"]
+    assert set(r["metrics"]) == {"probe", "dinolizer"} and list(r["metrics"]["probe"]["mean"]) == ["core", "cf", "all"]
+    assert list(r["metrics"]["probe"]) == ["mean", "max_regular", "max_all"] and list(r["metrics"]["dinolizer"]) == ["max"]
+    assert "max_all" in r["notes"]["probe_score"]
 
 
 def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
@@ -272,15 +277,16 @@ def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
     bm.evaluate(items, _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lambda *_: None)
     r = json.loads((tmp_path / "out" / "results.json").read_text())
     table = pd.read_csv(tmp_path / "out" / "metrics.csv")
-    assert len(table) == 2 * 4                                     # 2 models x (3 benchmarks + all)
+    assert len(table) == (3 + 1) * 4                               # (3 PROBE scores + DinoLizer) x (3 sets + all)
+    assert list(table.columns[:3]) == ["model", "aggregation", "benchmark"]
     for row in table.to_dict("records"):
-        g = r["metrics"][row["model"]][row["benchmark"]]
+        g = r["metrics"][row["model"]][row["aggregation"]][row["benchmark"]]
         assert row["images"] == g["counts"]["images"]
         for key in ("accuracy", "recall", "roc_auc", "brier"):
             assert (pd.isna(row[key]) and g[key] is None) or row[key] == pytest.approx(g[key])
     pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
     for model in ("probe", "dinolizer"):
-        c = r["metrics"][model]["all"]["counts"]
+        c = r["metrics"][model][list(r["metrics"][model])[0]]["all"]["counts"]
         assert c["tp"] + c["fp"] + c["tn"] + c["fn"] == c["scored"] == (pred["model"] == model).sum()
 
 
@@ -430,3 +436,15 @@ def test_resume_of_an_old_format_folder_names_the_missing_columns(tmp_path):
     (out / "predictions.csv").write_text(",".join(bm.PRED_COLUMNS[:11]) + "\n")
     with pytest.raises(bm.BenchmarkError, match="missing columns: n_tiles_regular, n_tiles_edge"):
         bm.evaluate(items, params, lambda k: STUBS[k](), out, resume=True, log=lambda *_: None)
+
+
+def test_headline_shows_the_three_probe_scores_per_set(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    summary = bm.evaluate(bm.read_labels(root), _params(root), lambda k: STUBS[k](), tmp_path / "out",
+                          log=lambda *_: None)
+    lines = bm.headline(summary).splitlines()
+    assert "cover%" in lines[0] and len(lines) == 1 + (3 + 1) * 4
+    core = [line.split()[:3] for line in lines[1:] if line.split()[2] == "core"]
+    assert core == [["probe", "mean", "core"], ["probe", "max_regular", "core"], ["probe", "max_all", "core"],
+                    ["dinolizer", "max", "core"]]
+    assert lines[1].split()[-1] == "100.0" and lines[-1].split()[-1] == "n/a"

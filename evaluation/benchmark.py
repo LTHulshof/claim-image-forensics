@@ -301,7 +301,7 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
         del detector
         gc.collect()
     predictions = load_predictions(out_dir / "predictions.csv")
-    summary = benchmark_metrics.summarise(predictions, params["threshold"], ORDER)
+    summary = benchmark_metrics.summarise(predictions, params["threshold"], ORDER, AGGREGATIONS)
     write_results(out_dir, summary, run, items, predictions)
     return summary
 
@@ -311,7 +311,11 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
 UPSTREAM_KEYS = {"probe": "PROBE", "dinolizer": "DINOLIZER"}
 NOTES = {
     "labels": "1 = AI-generated (positive), 0 = real.",
-    "probe_score": "PROBE-DINOv2: upstream P(AI-generated), sigmoid of the mean tile logit.",
+    "probe_score": "PROBE-DINOv2, three image scores from the same tiles: mean = upstream P(AI-generated), "
+                   "sigmoid of the mean regular-tile logit (the 'score' column); max_regular = highest "
+                   "regular-tile probability; max_all = highest probability over regular and edge tiles.",
+    "edge_tiles": "Edge tiles (our addition) cover the right/bottom strips the regular 336 px grid drops; "
+                  "they count only in max_all, never in the mean. Every tile is in tiles.csv.",
     "dinolizer_score": "DinoLizer: highest local AI probability of its full-resolution map, used as an "
                        "image-level proxy; DinoLizer is a localisation model.",
     "threshold": "Predictions use the threshold in parameters; best_f1_threshold is reported only, never applied.",
@@ -324,7 +328,8 @@ NOTES = {
 }
 FLAT_KEYS = ("accuracy", "precision", "recall", "f1", "specificity", "fpr", "fnr", "balanced_accuracy", "mcc",
              "roc_auc", "average_precision", "recall_at_fpr_1pct", "recall_at_fpr_5pct", "best_f1_threshold",
-             "best_f1", "brier", "mean_score_real", "mean_score_ai", "time_mean_s", "time_p95_s", "peak_mem_mb")
+             "best_f1", "brier", "mean_score_real", "mean_score_ai", "time_mean_s", "time_p95_s", "peak_mem_mb",
+             "coverage_mean_pct")
 
 
 def _now() -> str:
@@ -389,9 +394,11 @@ def environment() -> dict:
 
 def metrics_table(summary: dict) -> pd.DataFrame:
     rows = []
-    for model, sets in summary.items():
-        for name, g in sets.items():
-            rows.append({"model": model, "benchmark": name, **g["counts"], **{k: g[k] for k in FLAT_KEYS}})
+    for model, aggs in summary.items():
+        for agg, sets in aggs.items():
+            for name, g in sets.items():
+                rows.append({"model": model, "aggregation": agg, "benchmark": name, **g["counts"],
+                             **{k: g[k] for k in FLAT_KEYS}})
     return pd.DataFrame(rows)
 
 
@@ -511,15 +518,20 @@ def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], l
 
 
 def headline(summary: dict) -> str:
-    lines = [f"{'model':<10} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} {'AUC':>6} {'R@5%FPR':>8}"]
+    lines = [f"{'model':<10} {'score':<12} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} "
+             f"{'AUC':>6} {'R@5%FPR':>8} {'cover%':>7}"]
 
     def f(v):
         return "   n/a" if v is None else f"{v:6.3f}"
 
-    for model, sets in summary.items():
-        for name, g in sets.items():
-            lines.append(f"{model:<10} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} {f(g['precision'])} "
-                         f"{f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   {f(g['recall_at_fpr_5pct'])}")
+    for model, aggs in summary.items():
+        for name in next(iter(aggs.values()), {}):              # per set, the model's scores together
+            for agg, sets in aggs.items():
+                g = sets[name]
+                cover = "    n/a" if g.get("coverage_mean_pct") is None else f"{g['coverage_mean_pct']:7.1f}"
+                lines.append(f"{model:<10} {agg:<12} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} "
+                             f"{f(g['precision'])} {f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   "
+                             f"{f(g['recall_at_fpr_5pct'])} {cover}")
     return "\n".join(lines)
 
 
