@@ -216,6 +216,46 @@ The public test sets named in the Smaug-AI-Image-Detector model card, downloaded
 - **CommunityForensics selection:** the original list of 24 files was not kept, so the script fixes a new one, chosen by a documented rule from the parquet footers only (`--select-cf` repeats it). It has 8 real and 16 AI files covering all 21 generators: 3,017 images (1,005 real, 2,012 AI), including one file of high-resolution real camera photos.
 - **Licences:** non-commercial use only. This data is for internal research and evaluation; it is never shared with customers or used in a product.
 
+## Evaluating on the benchmarks
+
+After `scripts/download_datasets.py` has run, evaluate the detectors on the benchmarks:
+
+```bash
+.venv/bin/python -m evaluation.benchmark --dry-run              # selection and estimated duration
+.venv/bin/python -m evaluation.benchmark                        # all benchmarks, both models
+.venv/bin/python -m evaluation.benchmark --reddit --models probe --limit 500
+.venv/bin/python -m evaluation.benchmark --resume results/benchmark-20261223T120000Z
+```
+
+- **Datasets:** `--core`, `--reddit`, `--cf`; without any of them, all three run. `--limit N --seed S` takes a reproducible sample of N images per benchmark with the same real/AI ratio.
+- **Models:** `--models probe,dinolizer` (default both). PROBE runs over all selected images first, then DinoLizer.
+  - The PROBE score is the upstream `P(AI-generated)`.
+  - The DinoLizer score is its highest local AI probability, a proxy, because DinoLizer is a localisation model.
+- **Other options:** `--threshold` (default 0.5, upstream's), `--device`, `--dtype` and the batch sizes, as in the app.
+- **Duration:** time grows with image size, because both models analyse the full resolution. A small measurement on a MacBook Air (MPS, 5 images per benchmark) gave a median of 1.4 s per image for PROBE (mean 2.3 s) and 4.9 s for DinoLizer (mean 12 s, up to 85 s for a high-resolution photo). That extrapolates to roughly 9 h for PROBE and 2 days for DinoLizer on all 17,257 images. `--dry-run` times up to 10 images per benchmark and estimates each benchmark separately. Use `--limit` for quick runs, and `--resume` after an interruption: images already scored are skipped, and changed parameters are refused.
+- **Output** in `results/benchmark-<UTC>/` (gitignored):
+  - `results.json`:
+    - metrics per model, per benchmark and over all selected benchmarks;
+    - the parameters and the command;
+    - model checkpoints with SHA-256 and upstream commits;
+    - dataset repos, revisions, parquet files, and counts per label and image format;
+    - environment, git commit and timing.
+  - `metrics.csv`: the same metrics as a flat table.
+  - `predictions.csv`: one row per image and model: score, prediction, error and time.
+- **Metrics:**
+  - counts and the confusion matrix;
+  - accuracy, precision, recall, F1, specificity, false positive and false negative rate, balanced accuracy and MCC at the threshold;
+  - ROC AUC and average precision;
+  - recall at 1% and 5% false positive rate;
+  - the F1-optimal threshold (reported only, never applied);
+  - Brier score and mean score per class;
+  - recall per generator and false positive rate per real source;
+  - mean and p95 time and peak memory.
+
+  A metric that is undefined for a slice (for example AUC with one class) is `null`.
+- **Decoding:** images are decoded to RGB pixels; metadata (such as C2PA manifests) is never used. TIFF, WebP and GIF (first frame) are decoded for the benchmark only; the app still accepts JPEG and PNG. Images that fail are recorded with their error and excluded from the metrics.
+- The benchmark licences are non-commercial: results are for internal research and evaluation only.
+
 ## Tests
 
 ```bash
