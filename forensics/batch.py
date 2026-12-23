@@ -24,6 +24,8 @@ CSV_COLUMNS = [
     "dinolizer_regions", "dinolizer_largest_region_pct", "dinolizer_area_pct_090", "dinolizer_top01pct_mean",
     # appended for the PROBE tile map (probe-tiles)
     "probe_max_tile_score", "probe_tiles", "probe_tiles_over_05", "probe_unanalysed_pct",
+    # appended for PROBE edge tiles (probe-edge-tiles); probe_max_tile_score now covers them too
+    "probe_edge_tiles", "probe_tiles_over_05_edge", "probe_coverage_pct",
 ]
 
 
@@ -129,8 +131,11 @@ def row(item: BatchItem) -> dict:
         "dinolizer_top01pct_mean": _round(d and d.top01pct_mean),
         "probe_max_tile_score": _round(p and p.max_tile_score),
         "probe_tiles": len(p.tile_logits) if p else "",
-        "probe_tiles_over_05": p.tiles_over_05 if p else "",
+        "probe_tiles_over_05": p.tiles_over_05_regular if p else "",
         "probe_unanalysed_pct": _round(p and p.unanalysed_pct, 4),
+        "probe_edge_tiles": len(p.edge_logits) if p else "",
+        "probe_tiles_over_05_edge": p.tiles_over_05_edge if p else "",
+        "probe_coverage_pct": _round(p and p.coverage_pct, 4),
         **item.extra,
     }
 

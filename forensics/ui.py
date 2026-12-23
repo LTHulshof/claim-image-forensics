@@ -92,27 +92,35 @@ def show_probe_view(base, original_size: tuple[int, int], result: ProbeResult, k
     st.write(f"Label at 0.5: **{result.label}** · {result.n_patches} tiles of "
              f"{result.tile_size}×{result.tile_size} px")
     st.caption(run_info(result))
-    cols = st.columns(3)
-    cols[0].metric("Highest tile AI probability", f"{result.max_tile_score:.3f}",
-                   help="Sigmoid of the highest tile logit. The upstream score averages all tiles, "
-                        "which can hide one suspicious tile.")
-    cols[1].metric("Tiles > 0.5", f"{result.tiles_over_05} / {len(result.tile_logits)}")
-    cols[2].metric("Not analysed", pct(result.unanalysed_pct),
-                   help="Share of the image outside every tile; upstream drops this remainder.")
-    st.caption("Tile scores are our addition, not upstream, and not yet validated as a localisation "
-               "signal: an indicator for further investigation, not proof.")
+    cols = st.columns(4)
+    cols[0].metric("Highest local AI probability", f"{result.max_local_score:.3f}",
+                   help="Sigmoid of the highest logit over all tiles, regular and edge. The upstream "
+                        "score averages the regular tiles, which can hide one suspicious tile.")
+    cols[1].metric("Tiles > 0.5", f"{result.tiles_over_05} / {len(result.tile_logits) + len(result.edge_logits)}",
+                   help=f"Regular {result.tiles_over_05_regular} / {len(result.tile_logits)}, "
+                        f"edge {result.tiles_over_05_edge} / {len(result.edge_logits)}.")
+    cols[2].metric("Coverage", pct(result.coverage_pct),
+                   help="Share of the image inside at least one tile (regular or edge).")
+    cols[3].metric("Outside upstream score", pct(result.unanalysed_pct),
+                   help="Share of the image outside every regular tile: upstream drops it, so the "
+                        "P(AI-generated) score ignores it. Edge tiles analyse it.")
+    st.caption("Tile scores and edge tiles are our addition, not upstream, and not yet validated as a "
+               "localisation signal: an indicator for further investigation, not proof.")
     if result.padded:
         st.info("This image is smaller than 336 px on at least one side. PROBE repeats it to fill its tiles, "
                 "so the tiles contain repeated copies of the photo and no tile map is shown.")
     else:
         opacity = st.slider("Tile opacity (%)", 0, 100, 50, key=f"{key}_probe_opacity") / 100
-        show_gaps = st.toggle("Show unanalysed areas", value=True, key=f"{key}_probe_unanalysed")
-        st.altair_chart(tiles.tile_chart(base, original_size, result, opacity, show_gaps), width="content",
+        show_outside = st.toggle("Show area outside the upstream score", value=False, key=f"{key}_probe_outside")
+        st.altair_chart(tiles.tile_chart(base, original_size, result, opacity, show_outside), width="content",
                         key=f"{key}_probe_chart")
-        st.caption("Hover over a tile for its exact probability. Legend colours are shown at full strength; "
-                   "on the photo, lower probabilities are drawn more transparently.")
+        st.caption("Where tiles overlap, the map shows the highest probability. Solid lines are regular tiles, "
+                   "dashed lines edge tiles. Hover over the map for the value and every covering tile. Legend "
+                   "colours are shown at full strength; on the photo, lower probabilities are drawn more "
+                   "transparently.")
         st.caption(tiles.unanalysed_caption(result))
-    with st.expander(f"All {len(result.tile_logits)} tiles"):
+    with st.expander(f"All {len(result.tile_logits) + len(result.edge_logits)} tiles "
+                     f"({len(result.tile_logits)} regular, {len(result.edge_logits)} edge)"):
         st.dataframe(pd.DataFrame(tiles.tile_table(result)), hide_index=True, key=f"{key}_probe_tiles")
 
 

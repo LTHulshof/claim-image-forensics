@@ -113,3 +113,115 @@ def test_backbone_config_with_custom_code_is_refused(tmp_path):
         probe.refuse_remote_code(cfg)
     cfg.write_text('{"model_type": "dinov2_with_registers"}')
     probe.refuse_remote_code(cfg)
+
+
+# --- edge tiles (probe-edge-tiles) -------------------------------------------
+
+def _kinds(tiles):
+    from collections import Counter
+    return Counter(k for _, _, k in tiles)
+
+
+@pytest.mark.parametrize("size, rows_cols, edges", [
+    ((1008, 672), (2, 3), {}),
+    ((1008, 700), (2, 3), {"bottom": 3}),
+    ((1600, 1200), (3, 4), {"right": 3, "bottom": 4, "corner": 1}),
+    ((4386, 3272), (9, 13), {"right": 9, "bottom": 13, "corner": 1}),
+])
+def test_edge_tiles_for_the_acceptance_sizes(size, rows_cols, edges):
+    rows, cols, _ = probe.tile_grid(*size)
+    assert (rows, cols) == rows_cols
+    tiles = probe.edge_tiles(*size)
+    assert dict(_kinds(tiles)) == edges
+    assert probe.coverage_mask(*size, probe.all_tiles(*size)).all()
+
+
+def test_edge_tile_positions_are_anchored_to_the_edges():
+    tiles = probe.edge_tiles(1008, 700)
+    assert tiles == [(0, 364, "bottom"), (336, 364, "bottom"), (672, 364, "bottom")]
+    tiles = probe.edge_tiles(1600, 1200)
+    assert {x for x, _, k in tiles if k == "right"} == {1264}
+    assert {y for _, y, k in tiles if k == "bottom"} == {864}
+    assert (1264, 864, "corner") in tiles
+
+
+def test_regular_tiles_cover_only_the_upstream_area():
+    mask = probe.coverage_mask(1008, 700, [t for t in probe.all_tiles(1008, 700) if t[2] == "regular"])
+    assert mask.mean() == pytest.approx(672 / 700)  # 4% outside the upstream score
+
+
+def test_random_sizes_are_fully_covered_without_repeats_or_overflow():
+    rng = np.random.default_rng(0)
+    for width, height in rng.integers(336, 5001, size=(200, 2)):
+        width, height = int(width), int(height)
+        tiles = probe.all_tiles(width, height)
+        positions = [(x, y) for x, y, _ in tiles]
+        assert len(positions) == len(set(positions)), (width, height)
+        assert all(0 <= x and x + 336 <= width and 0 <= y and y + 336 <= height for x, y in positions)
+        assert probe.coverage_mask(width, height, tiles).all(), (width, height)
+
+
+def test_padded_image_uses_repeat_padding_and_covers_every_original_pixel():
+    width, height = 300, 700
+    assert probe.tiled_size(width, height) == (600, 700)
+    tiles = probe.all_tiles(width, height)
+    assert _kinds(tiles) == {"regular": 2, "right": 2, "bottom": 1, "corner": 1}
+    assert all(x + 336 <= 600 and y + 336 <= 700 for x, y, _ in tiles)
+    assert probe.coverage_mask(width, height, tiles).all()
+
+
+class _CountingModel(MeanPixelModel):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def forward(self, x):
+        self.calls.append(x.shape[0])
+        return super().forward(x)
+
+
+def test_score_uses_only_the_regular_tiles_and_edge_tiles_share_the_pass():
+    img = _image(1100, 800, seed=4)  # 2x3 regular, remainder on both sides
+    model = _CountingModel()
+    result = probe.ProbeDetector(model=model, patch_batch_size=4).predict(img)
+    with torch.no_grad():
+        regular_only = model(probe.preprocess(img)).squeeze(-1)
+    assert result.n_patches == 6
+    assert result.tile_logits == [float(v) for v in regular_only]
+    assert (result.logit, result.score) == probe.aggregate(regular_only)
+    assert [k for _, _, k in result.edge_boxes] == ["right", "right", "bottom", "bottom", "bottom", "corner"]
+    assert len(result.edge_logits) == 6
+    # regular tiles batched as in a regular-only run, then the edge tiles; nothing twice
+    assert model.calls[:-1] == [4, 2, 4, 2]
+
+
+def test_edge_patches_are_the_original_pixels_at_the_edge():
+    img = _image(1100, 800, seed=5)
+    tensor = probe.normalised(img)
+    edges = probe.edge_tiles(*img.size)
+    patches = probe.edge_patches(tensor, edges)
+    assert torch.equal(patches[0], tensor[:, 0:336, 764:1100])            # right, row 0
+    assert torch.equal(patches[-1], tensor[:, 464:800, 764:1100])         # corner
+    assert torch.equal(probe.preprocess(img), probe.regular_patches(tensor))
+
+
+def test_result_metrics_cover_regular_and_edge_tiles():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 700, seed=6))
+    result.tile_logits = [-3.0] * 6
+    result.edge_logits = [-2.0, 4.0, -1.0]
+    assert result.max_local_score == pytest.approx(1 / (1 + math.exp(-4.0)))
+    assert result.max_tile_score == result.max_local_score
+    assert (result.tiles_over_05_regular, result.tiles_over_05_edge, result.tiles_over_05) == (0, 1, 1)
+    assert result.coverage_pct == pytest.approx(100.0)
+    assert result.unanalysed_pct == pytest.approx(100 * 28 / 700)
+
+
+def test_exact_multiple_has_no_edge_tiles():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
+    assert result.edge_boxes == [] and result.edge_logits == [] and result.coverage_pct == 100.0
+
+
+def test_padded_image_gets_edge_tiles_and_full_coverage():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(300, 700, seed=7))
+    assert result.padded and result.n_patches == 2
+    assert len(result.edge_boxes) == 4 and result.coverage_pct == 100.0
