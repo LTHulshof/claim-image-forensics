@@ -311,3 +311,122 @@ def test_resume_note_only_for_images_of_the_same_model(tmp_path):
     lines = []
     bm.evaluate(bm.read_labels(root), _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lines.append)
     assert not any("resumed" in str(line) for line in lines)
+
+
+# --- tile scores ---------------------------------------------------------------
+
+def _sig(x):
+    return 1 / (1 + np.exp(-x))
+
+
+class KnownTiles:
+    """The PROBE stub with fixed tile logits: regular 0.1 * k, edge tiles -1, 3, -2, ..."""
+
+    def __init__(self):
+        self.inner = probe_stub()
+        self.checksums = self.inner.checksums
+
+    def predict(self, image):
+        result = self.inner.predict(image)
+        result.tile_logits = [0.1 * k for k in range(len(result.tile_logits))]
+        result.edge_logits = [[-1.0, 3.0, -2.0][k % 3] for k in range(len(result.edge_logits))]
+        return result
+
+
+def _sized_benchmark(root, sizes):
+    """One core image per (width, height), alternating real / AI."""
+    make_benchmark(root, sizes={"core": (len(sizes) // 2, len(sizes) - len(sizes) // 2)})
+    for path, size in zip(sorted((root / "images" / "core").iterdir()), sizes):
+        Image.new("RGB", size, (90, 120, 150)).save(path, format="JPEG")
+    return root
+
+
+def _run_known(tmp_path, sizes, **kw):
+    root = _sized_benchmark(tmp_path / "b", sizes)
+    params = _params(root, models=["probe"], benchmarks=["core"], **kw)
+    bm.evaluate(bm.read_labels(root), params, lambda k: KnownTiles(), tmp_path / "out", log=lambda *_: None)
+    return (bm.load_predictions(tmp_path / "out" / "predictions.csv"),
+            pd.read_csv(tmp_path / "out" / "tiles.csv", keep_default_na=False))
+
+
+def test_tiles_csv_lists_regular_tiles_in_unfold_order_then_edge_tiles(tmp_path):
+    from forensics import probe
+
+    pred, tiles = _run_known(tmp_path, [(1100, 800)])
+    file = pred["file"].iloc[0]
+    rows = tiles[tiles["file"] == file]
+    edges = probe.edge_tiles(1100, 800)
+    assert len(rows) == 2 * 3 + len(edges) and len(edges) == 2 + 3 + 1
+    assert list(rows["tile"]) == list(range(len(rows)))
+    assert list(rows["kind"]) == ["regular"] * 6 + ["right"] * 2 + ["bottom"] * 3 + ["corner"]
+    regular = rows.iloc[:6]
+    assert list(zip(regular["x0"], regular["y0"])) == [(c * 336, r * 336) for r in range(2) for c in range(3)]
+    assert list(zip(rows.iloc[6:]["x0"], rows.iloc[6:]["y0"])) == [(x, y) for x, y, _ in edges]
+    assert ((rows["x1"] - rows["x0"]) == 336).all() and ((rows["y1"] - rows["y0"]) == 336).all()
+    assert rows["probability"].to_numpy() == pytest.approx(_sig(rows["logit"].to_numpy()))
+    assert (rows["padded"] == 0).all() and (rows["model"] == "probe").all()
+
+
+def test_three_probe_scores_match_the_tiles(tmp_path):
+    pred, tiles = _run_known(tmp_path, [(1100, 800), (1008, 672)])
+    with_edges, exact = pred.iloc[0], pred.iloc[1]
+    assert with_edges["score_max_regular"] == pytest.approx(_sig(0.5))      # tiles 0.0 .. 0.5
+    assert with_edges["score_max_all"] == pytest.approx(_sig(3.0))          # an edge tile
+    assert (with_edges["n_tiles_regular"], with_edges["n_tiles_edge"]) == (6, 6)
+    assert with_edges["coverage_pct"] == pytest.approx(100.0)
+    assert exact["n_tiles_edge"] == 0 and exact["score_max_all"] == exact["score_max_regular"]
+    assert (pred["score"] == pred["score_mean"]).all()
+    for agg in ("mean", "max_regular", "max_all"):
+        assert list(pred[f"prediction_{agg}"].astype(int)) == list((pred[f"score_{agg}"] > 0.5).astype(int))
+    for _, row in pred.iterrows():
+        assert row["score_max_all"] == pytest.approx(tiles[tiles["file"] == row["file"]]["probability"].max())
+
+
+def test_dinolizer_rows_leave_the_probe_columns_empty_and_write_no_tiles(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    bm.evaluate(bm.read_labels(root), _params(root, models=["dinolizer"]), lambda k: STUBS[k](), tmp_path / "out",
+                log=lambda *_: None)
+    with (tmp_path / "out" / "predictions.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows and all(r[c] == "" for r in rows for c in bm.PRED_COLUMNS[11:])
+    assert all(r["score"] != "" for r in rows)
+    assert not (tmp_path / "out" / "tiles.csv").exists()
+
+
+def test_resume_after_a_crash_between_tiles_and_prediction_keeps_each_tile_once(tmp_path, monkeypatch):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    params = _params(root, models=["probe"])
+    bm.evaluate(items, params, lambda k: STUBS[k](), tmp_path / "full", log=lambda *_: None)
+
+    original, calls = bm.tile_rows, {"n": 0}
+
+    def crash_after_fourth(item, result):          # all tiles of image 4 written, then no prediction row
+        calls["n"] += 1
+        rows = original(item, result)
+        yield from rows
+        if calls["n"] == 4:
+            raise _Interrupt
+
+    monkeypatch.setattr(bm, "tile_rows", crash_after_fourth)
+    with pytest.raises(_Interrupt):
+        bm.evaluate(items, params, lambda k: STUBS[k](), tmp_path / "part", log=lambda *_: None)
+    monkeypatch.setattr(bm, "tile_rows", original)
+    part_tiles = pd.read_csv(tmp_path / "part" / "tiles.csv")
+    assert part_tiles["file"].nunique() == 4 and len(bm.load_predictions(tmp_path / "part" / "predictions.csv")) == 3
+    bm.evaluate(items, params, lambda k: STUBS[k](), tmp_path / "part", resume=True, log=lambda *_: None)
+    full = pd.read_csv(tmp_path / "full" / "tiles.csv").sort_values(["file", "tile"]).reset_index(drop=True)
+    part = pd.read_csv(tmp_path / "part" / "tiles.csv").sort_values(["file", "tile"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(part, full)
+
+
+def test_resume_of_an_old_format_folder_names_the_missing_columns(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    params = _params(root, models=["probe"])
+    out = tmp_path / "old"
+    out.mkdir()
+    (out / "run.json").write_text(json.dumps({"parameters": params}))
+    (out / "predictions.csv").write_text(",".join(bm.PRED_COLUMNS[:11]) + "\n")
+    with pytest.raises(bm.BenchmarkError, match="missing columns: n_tiles_regular, n_tiles_edge"):
+        bm.evaluate(items, params, lambda k: STUBS[k](), out, resume=True, log=lambda *_: None)
