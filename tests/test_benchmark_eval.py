@@ -1,4 +1,5 @@
 import csv
+import json
 import subprocess
 
 import numpy as np
@@ -240,3 +241,44 @@ def test_parse_args_defaults_and_model_order():
     assert params["benchmarks"] == ["reddit", "cf"]
     with pytest.raises(SystemExit):
         bm.parse_args(["--models", "smaug"])
+
+
+# --- results files -------------------------------------------------------------
+
+def test_results_json_has_metrics_parameters_and_provenance(tmp_path):
+    root = _big_benchmark(tmp_path / "b", formats=("jpg", "tif"))
+    items = bm.select(bm.read_labels(root), ["core", "cf"])
+    bm.evaluate(items, _params(root, benchmarks=["core", "cf"]), lambda k: STUBS[k](), tmp_path / "out",
+                log=lambda *_: None)
+    r = json.loads((tmp_path / "out" / "results.json").read_text())
+    assert set(r) >= {"command", "parameters", "models", "data", "environment", "timing", "notes", "metrics"}
+    assert r["parameters"]["threshold"] == 0.5 and r["parameters"]["benchmarks"] == ["core", "cf"]
+    assert r["models"]["probe"]["checkpoints_sha256"] == {"probe.pth": "abc"}
+    assert len(r["models"]["dinolizer"]["upstream"]["commit"]) == 40
+    assert list(r["data"]) == ["core", "cf"]
+    core = r["data"]["core"]
+    assert core["dataset"] == "ComplexDataLab/OpenFake" and len(core["revision"]) == 40
+    assert core["images"] == 8 and core["real"] == 3 and core["ai"] == 5
+    assert core["formats"] == {"JPEG": 4, "TIFF": 4} and core["parquet_files"] == ["datasets/core/p.parquet"]
+    assert r["environment"]["git_commit"] and "torch" in r["environment"]["packages"]
+    assert r["timing"]["duration_s"] >= 0 and "internal research" in r["notes"]["licence"]
+    assert set(r["metrics"]) == {"probe", "dinolizer"} and list(r["metrics"]["probe"]) == ["core", "cf", "all"]
+
+
+def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    items = bm.read_labels(root)
+    bm.evaluate(items, _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lambda *_: None)
+    r = json.loads((tmp_path / "out" / "results.json").read_text())
+    table = pd.read_csv(tmp_path / "out" / "metrics.csv")
+    assert len(table) == 2 * 4                                     # 2 models x (3 benchmarks + all)
+    for row in table.to_dict("records"):
+        g = r["metrics"][row["model"]][row["benchmark"]]
+        assert row["images"] == g["counts"]["images"]
+        for key in ("accuracy", "recall", "roc_auc", "brier"):
+            assert (pd.isna(row[key]) and g[key] is None) or row[key] == pytest.approx(g[key])
+    pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
+    for model in ("probe", "dinolizer"):
+        c = r["metrics"][model]["all"]["counts"]
+        assert c["tp"] + c["fp"] + c["tn"] + c["fn"] == c["scored"] == (pred["model"] == model).sum()
+

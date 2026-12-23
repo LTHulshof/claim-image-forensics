@@ -206,14 +206,144 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
             raise BenchmarkError(f"{out_dir} already has predictions: use --resume or another --out")
         (out_dir / "run.json").write_text(json.dumps({"parameters": params}, indent=2))
     root = Path(params["root"])
+    run_file = out_dir / "run.json"
+    run = json.loads(run_file.read_text())
+    run.setdefault("started", _now())
+    run.setdefault("models", {})
+    run_file.write_text(json.dumps(run, indent=2))
     for model in params["models"]:
         detector = factory(model)
+        run["models"][model] = model_info(model, detector)
+        run_file.write_text(json.dumps(run, indent=2))
         log(f"== {model}: {len(items)} images")
         score_items(model, detector, items, root, params["threshold"], out_dir / "predictions.csv",
                     params["image_batch_size"], log)
         del detector
         gc.collect()
-    return benchmark_metrics.summarise(load_predictions(out_dir / "predictions.csv"), params["threshold"], ORDER)
+    predictions = load_predictions(out_dir / "predictions.csv")
+    summary = benchmark_metrics.summarise(predictions, params["threshold"], ORDER)
+    write_results(out_dir, summary, run, items, predictions)
+    return summary
+
+
+# --- results files -----------------------------------------------------------
+
+UPSTREAM_KEYS = {"probe": "PROBE", "dinolizer": "DINOLIZER"}
+NOTES = {
+    "labels": "1 = AI-generated (positive), 0 = real.",
+    "probe_score": "PROBE-DINOv2: upstream P(AI-generated), sigmoid of the mean tile logit.",
+    "dinolizer_score": "DinoLizer: highest local AI probability of its full-resolution map, used as an "
+                       "image-level proxy; DinoLizer is a localisation model.",
+    "threshold": "Predictions use the threshold in parameters; best_f1_threshold is reported only, never applied.",
+    "recall_at_fpr": "Highest recall among thresholds whose false positive rate is at most the target.",
+    "undefined": "Metrics that are not defined for a slice (e.g. one class only) are null.",
+    "pixels_only": "Models see decoded RGB pixels only; metadata such as C2PA manifests is never read.",
+    "formats": "TIFF, WebP and GIF (first frame) are decoded for the benchmark only; the app accepts JPEG/PNG.",
+    "licence": "Benchmark data is CC BY-NC 4.0 / CC BY-NC-SA 4.0: internal research and evaluation only; "
+               "never shared with customers or used in a product.",
+}
+FLAT_KEYS = ("accuracy", "precision", "recall", "f1", "specificity", "fpr", "fnr", "balanced_accuracy", "mcc",
+             "roc_auc", "average_precision", "recall_at_fpr_1pct", "recall_at_fpr_5pct", "best_f1_threshold",
+             "best_f1", "brier", "mean_score_real", "mean_score_ai", "time_mean_s", "time_p95_s", "peak_mem_mb")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def model_info(key: str, detector) -> dict:
+    from forensics import gates, upstream
+
+    up = getattr(upstream, UPSTREAM_KEYS[key])
+    dtype = getattr(detector, "dtype", None)
+    return {"name": getattr(detector, "name", key),
+            "score": NOTES[f"{key}_score"],
+            "checkpoints_sha256": dict(getattr(detector, "checksums", {})),
+            "upstream": {"repo": up.url, "commit": up.commit},
+            "device": getattr(detector, "device", None),
+            "dtype": getattr(dtype, "name", str(dtype)),
+            "licence_confirmed": gates.licence_confirmed()}
+
+
+def data_info(items: list[Item], predictions: pd.DataFrame) -> dict:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import download_datasets as dd
+
+    out = {}
+    for key in ORDER:
+        part = [i for i in items if i.benchmark == key]
+        if not part:
+            continue
+        b = dd.BENCHMARKS[key]
+        formats = predictions[predictions["benchmark"] == key].drop_duplicates("file")["format"]
+        out[key] = {"name": b.name, "dataset": b.repo_id, "revision": b.revision, "licence": b.licence,
+                    "parquet_files": sorted({i.source_parquet for i in part}),
+                    "images": len(part), "real": sum(i.label == 0 for i in part), "ai": sum(i.label for i in part),
+                    "formats": {str(k): int(v) for k, v in formats.replace("", "undecoded").value_counts().items()}}
+    return out
+
+
+def environment() -> dict:
+    import os
+    import platform
+    import subprocess
+
+    import PIL
+    import sklearn
+    import torch
+
+    def git(*args):
+        try:
+            return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    return {"git_commit": git("rev-parse", "HEAD"), "git_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+            "git_dirty": bool(git("status", "--porcelain")), "python": platform.python_version(),
+            "platform": platform.platform(), "machine": platform.machine(),
+            "packages": {"torch": torch.__version__, "numpy": np.__version__, "pandas": pd.__version__,
+                         "pillow": PIL.__version__, "scikit-learn": sklearn.__version__},
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS")}
+
+
+def metrics_table(summary: dict) -> pd.DataFrame:
+    rows = []
+    for model, sets in summary.items():
+        for name, g in sets.items():
+            rows.append({"model": model, "benchmark": name, **g["counts"], **{k: g[k] for k in FLAT_KEYS}})
+    return pd.DataFrame(rows)
+
+
+def _clean(value):
+    """NaN/inf (e.g. no memory reading) become None, so results.json stays valid JSON."""
+    if isinstance(value, dict):
+        return {k: _clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def write_results(out_dir: Path, summary: dict, run: dict, items: list[Item], predictions: pd.DataFrame) -> dict:
+    finished = _now()
+    started = run.get("started", finished)
+    duration = (datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds()
+    results = {
+        "command": " ".join(["python -m evaluation.benchmark", *sys.argv[1:]]) if sys.argv else None,
+        "parameters": run["parameters"],
+        "models": run.get("models", {}),
+        "data": data_info(items, predictions),
+        "environment": environment(),
+        "timing": {"started": started, "finished": finished, "duration_s": duration},
+        "notes": NOTES,
+        "metrics": summary,
+    }
+    results = _clean(results)
+    (out_dir / "results.json").write_text(json.dumps(results, indent=2, allow_nan=False))
+    metrics_table(summary).to_csv(out_dir / "metrics.csv", index=False)
+    return results
 
 
 # --- command line ------------------------------------------------------------
@@ -345,11 +475,13 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = (args.resume or args.out or
                    REPO_ROOT / "results" / f"benchmark-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
         print(f"Selection ({len(items)} images) -> {out_dir}\n{describe(items)}")
-        summary = evaluate(items, params, factory, out_dir.expanduser(), resume=args.resume is not None)
+        out_dir = out_dir.expanduser()
+        summary = evaluate(items, params, factory, out_dir, resume=args.resume is not None)
     except (BenchmarkError, gates.GateClosed) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(headline(summary))
+    print(f"written: {out_dir / 'results.json'}, metrics.csv, predictions.csv")
     return 0
 
 
