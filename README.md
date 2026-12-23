@@ -54,7 +54,7 @@ Then open http://localhost:8501. The app listens on 127.0.0.1 only. `run.sh` nev
 
 - **Single image:** upload a JPEG or PNG and choose PROBE, DinoLizer or both (they run one after the other). You see:
   - the photo;
-  - the PROBE score, P(AI-generated), with a label at threshold 0.5;
+  - the PROBE result: the upstream score P(AI-generated) with a label at threshold 0.5, plus a tile map; see [Reading the PROBE output](#reading-the-probe-output);
   - the DinoLizer result: headline score, secondary metrics, overlay (heatmap or mask, with an opacity slider) and zoomed regions; see [Reading the DinoLizer output](#reading-the-dinolizer-output);
   - per model: inference time, device, precision and peak memory.
 - **Batch:** upload several images. They are processed in chunks of the *image batch size* (default 4). The results table can be downloaded as CSV. A failing image gets an `error` value and doesn't stop the batch. The detail view shows the same DinoLizer result as a single image.
@@ -68,10 +68,40 @@ The sidebar holds:
 - **Permission status** for both gates.
 - **Save heatmaps to disk:** off by default. Photos themselves are never saved.
 
-CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype, dinolizer_regions, dinolizer_largest_region_pct, dinolizer_area_pct_090, dinolizer_top01pct_mean`.
+CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype, dinolizer_regions, dinolizer_largest_region_pct, dinolizer_area_pct_090, dinolizer_top01pct_mean, probe_max_tile_score, probe_tiles, probe_tiles_over_05, probe_unanalysed_pct, probe_edge_tiles, probe_tiles_over_05_edge, probe_coverage_pct`.
+- `probe_max_tile_score` is the highest local AI probability over regular and edge tiles; `probe_tiles` and `probe_tiles_over_05` count regular tiles, the `_edge` columns edge tiles.
 - `dinolizer_max` is the highest local AI probability.
 - `dinolizer_mean` is kept for completeness; it is not a detection score.
 - All `*_pct` columns are percentages of the image's pixels.
+
+## Reading the PROBE output
+
+PROBE cuts the photo into **non-overlapping 336 × 336 px tiles**, scores each tile, and reports `P(AI-generated)` = sigmoid of the **mean** tile score. That upstream score stays the headline and the `probe_score` column.
+
+**Why the mean can hide a small edit.** Take 117 tiles where one tile looks strongly AI-generated and the rest strongly real (logits +5 and −5). The mean gives a score of about 0.007, and the one suspicious tile disappears. The app therefore also shows the tiles themselves.
+
+**Edge tiles** (our addition, not upstream). Upstream drops what is left after the last full tile: up to 335 px at the bottom and right. For photos between 336 and 671 px on a side that is most of the photo (a 608 × 608 image keeps one tile, about 70% dropped). To analyse every pixel, the app adds overlapping 336 × 336 tiles anchored to the edges: one per tile row at the right edge, one per tile column at the bottom edge, and one in the bottom-right corner. They use original pixels (no resizing or padding) and are scored in the same step as the regular tiles. They never enter the upstream score: `P(AI-generated)` stays bit-identical.
+
+**Tile metrics** (our addition, not upstream):
+
+| Metric | Meaning |
+|---|---|
+| Highest local AI probability | Probability of the most suspicious tile, regular or edge (`probe_max_tile_score`). |
+| Tiles > 0.5 | Tiles above 0.5 out of all tiles; the help text splits regular and edge. |
+| Coverage | Share of the photo inside at least one tile: 100% (`probe_coverage_pct`). |
+| Outside upstream score | Share of the photo outside every regular tile, so ignored by `P(AI-generated)` but analysed by edge tiles (`probe_unanalysed_pct`). |
+
+Tile scores are **not validated** as a localisation signal. In our measurements, genuine photos also had tiles above 0.5, and thin AI strips and small AI blocks were not picked up, inside regular or edge tiles (see `docs/upstream-changes.md`). Treat a high tile as a reason to look closer, never as proof.
+
+**Tile map:**
+- Where tiles overlap, each pixel shows the **highest** probability of the tiles covering it (never an average). Colour and opacity follow that probability, so low values leave the photo unchanged; a slider sets the strength.
+- Regular tile boundaries are solid grey lines; edge-tile boundaries are dashed.
+- The toggle *Show area outside the upstream score* (off by default) lightly hatches the pixels the upstream score ignores.
+- A horizontal colour legend underneath the map gives the probability scale (0, 0.25, 0.5, 0.75, 1). Its colours are at full strength; on the photo, lower probabilities are drawn more transparently.
+- **Hover:** the map is split into cells along every tile boundary. The tooltip shows the cell's value (the maximum) and every tile covering it, with tile number, kind (regular, right/bottom/corner edge) and probability, plus the cell's pixel box.
+- A table under *All tiles* lists every regular and edge tile with its kind.
+
+**Small images:** when a side is under 336 px, PROBE repeats the photo to fill a tile. The tiles then contain copies of the photo, so no tile map is drawn.
 
 ## Reading the DinoLizer output
 
@@ -199,7 +229,8 @@ Before changing DinoLizer post-processing, record its probability maps as a base
 
 ```bash
 OMP_NUM_THREADS=4 .venv/bin/python scripts/record_dinolizer_baseline.py   # on the code before the change
-OMP_NUM_THREADS=4 .venv/bin/python -m pytest -m weights tests/test_baseline_dinolizer.py
+OMP_NUM_THREADS=4 .venv/bin/python scripts/record_probe_baseline.py       # same for PROBE scores
+OMP_NUM_THREADS=4 .venv/bin/python -m pytest -m weights tests/test_baseline_dinolizer.py tests/test_baseline_probe.py
 ```
 
 ## How the upstream models are used
@@ -213,7 +244,8 @@ app.py                     Streamlit entry point
 install.sh / run.sh        one-time install / offline start
 forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
 evaluation/                dataset scan, metrics, CLI
-scripts/                   setup_models.py, fetch_validation_images.py, record_dinolizer_baseline.py
+scripts/                   setup_models.py, fetch_validation_images.py, record_*_baseline.py,
+                           measure_probe_tiles.py
 tests/                     unit tests and weight-gated parity tests
 docs/upstream-changes.md   deviations, compatibility notes, licensing status
 ```

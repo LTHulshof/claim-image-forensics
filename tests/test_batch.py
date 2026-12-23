@@ -179,6 +179,32 @@ def test_single_batch_and_csv_values_agree():
 
 
 def test_csv_appends_region_columns_after_existing_ones():
-    assert batch.CSV_COLUMNS[-7:] == ["probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
+    assert batch.CSV_COLUMNS[-14:-7] == ["probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
                                       "dinolizer_regions", "dinolizer_largest_region_pct",
                                       "dinolizer_area_pct_090", "dinolizer_top01pct_mean"]
+
+
+# --- PROBE tile columns (probe-tiles) ----------------------------------------
+
+def test_csv_appends_probe_tile_columns_last():
+    assert batch.CSV_COLUMNS[-7:] == ["probe_max_tile_score", "probe_tiles", "probe_tiles_over_05",
+                                      "probe_unanalysed_pct",
+                                      "probe_edge_tiles", "probe_tiles_over_05_edge", "probe_coverage_pct"]
+    assert batch.CSV_COLUMNS[:12] == ["filename", "width", "height", "probe_score", "probe_label", "probe_time_s",
+                                      "dinolizer_max", "dinolizer_mean", "dinolizer_area_pct", "dinolizer_time_s",
+                                      "device", "error"]
+
+
+def test_probe_tile_metrics_agree_between_single_batch_and_csv():
+    data = _png_size(1008, 700)
+    single = stubs.probe_stub().predict(load_image(data))
+    (item,) = batch.process([("a.png", data)], {"probe": stubs.probe_stub()}, 1)
+    assert item.probe.tile_logits == single.tile_logits            # kept after shrink
+    (r,) = list(csv.DictReader(io.StringIO(batch.to_csv([batch.row(item)]).decode())))
+    assert float(r["probe_max_tile_score"]) == pytest.approx(round(single.max_tile_score, 4), abs=1e-12)
+    assert int(r["probe_tiles"]) == 6 and int(r["probe_tiles_over_05"]) == single.tiles_over_05_regular
+    assert int(r["probe_edge_tiles"]) == 3 and int(r["probe_tiles_over_05_edge"]) == single.tiles_over_05_edge
+    assert single.max_tile_score == single.max_local_score                # covers the edge tiles
+    assert float(r["probe_coverage_pct"]) == 100.0
+    assert float(r["probe_unanalysed_pct"]) == pytest.approx(round(single.unanalysed_pct, 4), abs=1e-12)
+    assert float(r["probe_unanalysed_pct"]) == pytest.approx(4.0)

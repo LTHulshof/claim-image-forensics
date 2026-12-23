@@ -36,6 +36,7 @@ def test_evaluate_public_dataset_with_stubs(dataset_tree, permissions):
     assert set(run.batch.CSV_COLUMNS) <= set(df.columns)
     assert e1["dinolizer_regions"] == 1 and e1["dinolizer_largest_region_pct"] == pytest.approx(50, abs=5)
     assert e1["dinolizer_area_pct_090"] > 40 and e1["dinolizer_top01pct_mean"] > 0.9
+    assert e1["probe_tiles"] >= 1 and 0 <= e1["probe_max_tile_score"] <= 1 and "probe_unanalysed_pct" in df.columns
     assert pd.isna(df[df["filename"] == "e3.png"].iloc[0]["loc_iou"])
     tables = run.metrics.summarise(df)
     assert set(tables["by_area"]["area_bin"]) == {"<1%", ">20%", "no mask"}

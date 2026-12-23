@@ -35,6 +35,56 @@ Method preserved, at `evaluate_dino.py` defaults:
 | EXIF orientation applied when decoding (both adapters) | Smartphone photos; this is the only preprocessing added beyond upstream. Upstream ignores EXIF, so for a photo with an orientation tag the input differs from upstream. The parity images carry no orientation tag. |
 | Not used: `EvaluateDataset` sampling (`fake_equal_real`), labels taken from paths, dataset metrics | Dataset evaluation is done in `evaluation/`. |
 
+**Dropped remainder.** Upstream's non-overlapping `unfold` drops every pixel after the last full 336 px tile: up to 335 px at the bottom and right. The upstream score keeps this, because changing its tiles would change the method; the app reports the share it ignores (`probe_unanalysed_pct`). Edge tiles (below) analyse these pixels separately.
+- A 4386 × 3272 photo loses the bottom 248 px and the right 18 px (8.0%).
+- A 608 × 608 image keeps one tile, so about 70% of it is not analysed.
+- An image needs a side under 336 px to be repeat-padded. If only one side is short, the other side can still have a remainder.
+
+**Tile scores (probe-tiles, our addition).** `predict()` keeps the tile logits it already computed, in `unfold` order, with the tile grid. The score, logit and label still come from `aggregate()`. On the 20-image parity set they are bit-identical to before the change (CPU, FP32, `OMP_NUM_THREADS=4`; `scripts/record_probe_baseline.py`, `tests/test_baseline_probe.py`), and the upstream parity test still passes. The highest tile AI probability, tiles > 0.5 and the tile map are reported next to the upstream score; upstream defines none of them.
+
+**Measurement (2026-12-22, MPS, FP32; `scripts/measure_probe_tiles.py`).** The sample is very small, so read these as indications, not validation.
+
+| Set | Result |
+|---|---|
+| 4 genuine car photos, full resolution (1918–4825 px) | Image score ≤ 0.04 on all four. Highest tile 0.012, **0.984, 0.767, 0.608**: 3 of 4 genuine photos have tiles above 0.5 (4, 4 and 2 tiles). |
+| 3 genuine photos with a thin strip of copied AI-generated pixels (3–6 × 140–260 px, ground-truth mask) | The tile containing the strip scores 0.0001, 0.147 and 0.0011, ranking 21/25, 8/117 and 10/12. It is never the highest tile, never above 0.5, and the image score stays ≤ 0.04. |
+| 16 upstream DinoLizer examples (DinoLizer's predicted region as a proxy for the edit; 512–1152 px) | Image score > 0.5 on 1 of 16. |
+
+Details for the 16 upstream examples:
+- **Single-tile images (6, all 608–640 px):** 30–98% of the edited pixels lie outside that one tile.
+- **Edits outside every tile (1 image):** the whole edit is in the unanalysed strips.
+- **Multi-tile images with the edit inside tiles (9):**
+  - the edited tile is the highest tile in 5 of the 9;
+  - it scores above 0.5 in 4 of the 9, and all 4 have an image score below 0.5 (for example 0.9998 against an image score of 0.0023).
+
+Conclusions:
+- The highest tile can reveal an object-sized edit that the mean hides.
+- At the same time, it is at least as high on genuine full-resolution photos, and it did not react to thin scratch-like strips.
+- It therefore stays a secondary indicator, labelled as not validated. Promoting it would need a proper labelled dataset (genuine photos plus real AI-edited claim-like photos with masks).
+- The large unanalysed share for 336–671 px images is a structural limit of the upstream method.
+
+**Edge tiles (probe-edge-tiles, our addition).** `edge_tiles()` adds overlapping 336 × 336 tiles anchored to the right edge (one per tile row), the bottom edge (one per tile column) and the bottom-right corner, at most R + C + 1 extra. They are cut from the same normalised tensor as the regular tiles: original pixels, no resizing, mirroring or extra padding (repeat-padded images keep upstream's padding). No position repeats a regular tile, and regular plus edge tiles cover every pixel (unit-tested on 200 random sizes).
+- The score, logit, label and `n_patches` still come only from the regular tiles through `aggregate()`.
+- Edge tiles run in the same inference step, **in their own batches after the regular tiles**. On CPU a tile's logit can change in the last bits with its batch-mates (measured: −3.910449743 alone vs −3.910449505 batched with edge tiles), so regular tiles keep exactly the batches of a regular-only run.
+- Verified: on the 20-image parity set the score and logit are bit-identical to the recorded baseline (CPU, FP32, `OMP_NUM_THREADS=4`); regular logits are bit-identical to a regular-only pass; the upstream parity test passes.
+- The highest local AI probability covers regular and edge tiles; the map shows the per-pixel maximum over overlapping tiles.
+
+**Edge-tile measurement (2026-12-22, MPS, FP32; `scripts/measure_probe_tiles.py`).** Again a very small sample: indications, not validation.
+
+| Set | Result |
+|---|---|
+| 3 genuine photos with AI-generated pixels placed **inside the former blind strip**, as a thin 200 × 6 px strip and as a 160 × 160 px block (6 images) | Every edited pixel is now inside an edge tile (before: none analysed). The covering edge tile scores 0.0001–0.22 (rank 5–35 of 21–140 tiles): never above 0.5, never the highest tile. The highest local probability is unchanged on all 6. |
+| 3 scratch-strip photos (edit inside regular tiles) | Unchanged: the edit's best tile is still a regular tile at 0.0001–0.147. |
+| 16 upstream DinoLizer examples (predicted region as proxy) | Edited pixels outside every tile: before up to 100% of an edit, now 0 on all 16. The highest local probability rises on 6 images, each time from an edge tile covering the edit: 0.206 → 0.848, 0.020 → 0.859, 0.0001 → 0.310, 0.0001 → 0.162, 0.206 → 0.627, 0.938 → 0.991. Images with a tile above 0.5: 5 → 8 of 16. The image whose whole edit lay in the dropped strips (`000000563809`) is now covered, but its edge tile scores 0.0013. |
+| 4 genuine photos, full resolution | The highest local probability is unchanged on all four (0.012, 0.984, 0.767, 0.608): edge tiles added no new false positive here. |
+
+Extra time per image (edge tiles, MPS): 1.1–3.9 s on the genuine full-resolution photos (+9 to +23 tiles on 12–117), 0.4–1.1 s on the 512–1152 px examples (+3 to +7 tiles on 1–9). Relative cost is highest for small images: a 608 × 608 image goes from 1 to 4 tiles.
+
+Conclusions:
+- Edge tiles close the blind spot: an object-sized edit near the bottom or right edge now reaches a tile, which raised 3 upstream examples above 0.5.
+- They do not make PROBE sensitive to thin strips or small blocks; DinoLizer remains the tool for small local edits.
+- The highest local probability stays a secondary, unvalidated indicator.
+
 ## DinoLizer (`forensics/dinolizer.py`)
 
 Method preserved:

@@ -180,3 +180,114 @@ def test_batch_detail_matches_single_view(app):
     _upload_and_run(app, "DinoLizer")  # same image in the single view (rendered before the batch tab)
     values = [m.value for m in app.metric]
     assert values[:6] == values[6:] == batch_values
+
+
+# --- PROBE tile map (probe-tiles) --------------------------------------------
+
+PROBE_METRICS = ["P(AI-generated)", "Highest local AI probability", "Tiles > 0.5", "Coverage",
+                 "Outside upstream score"]
+
+
+def _run_probe(at, png):
+    at.file_uploader(key="single_upload").set_value(("car.png", png, "image/png"))
+    at.run()
+    at.radio(key="single_choice").set_value("PROBE-DINOv2")
+    at.run()
+    at.button(key="single_run").click()
+    at.run()
+
+
+def test_single_probe_view_shows_tile_map_metrics_and_table(app):
+    _run_probe(app, _png(w=1008, h=700))
+    assert not app.exception
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    values = {m.label: m.value for m in app.metric}
+    assert values["Tiles > 0.5"].endswith("/ 9") and values["Coverage"] == "100.00%"
+    assert values["Outside upstream score"] == "4.00%"
+    captions = " ".join(c.value for c in app.caption)
+    assert "our addition, not upstream" in captions
+    assert "bottom 28 px outside the upstream score (4.0% of the image), analysed by edge tiles." in captions
+    assert app.slider(key="single_probe_opacity").value == 50
+    assert app.toggle(key="single_probe_outside").value is False
+    table = app.dataframe[0].value
+    assert len(table) == 9 and sorted(table["kind"].unique()) == ["bottom", "regular"]
+    app.slider(key="single_probe_opacity").set_value(90).run()
+    app.toggle(key="single_probe_outside").set_value(True).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+
+
+def test_small_image_explains_missing_tile_map(app):
+    _run_probe(app, _png(w=300, h=200))
+    assert not app.exception
+    assert any("repeats it to fill its tiles" in i.value for i in app.info)
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    values = {m.label: m.value for m in app.metric}
+    assert values["Outside upstream score"] == "0%" and values["Coverage"] == "100.00%"
+    assert not [s for s in app.slider if s.key == "single_probe_opacity"]
+
+
+def test_batch_probe_view_matches_single_view(app):
+    png = _png(w=1008, h=700)
+    app.file_uploader(key="batch_upload").set_value([("car.png", png, "image/png")])
+    app.run()
+    app.radio(key="batch_choice").set_value("PROBE-DINOv2").run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    batch_values = [m.value for m in app.metric]
+    assert [m.label for m in app.metric] == PROBE_METRICS
+    app.slider(key="batch_probe_opacity").set_value(20).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+    _run_probe(app, png)
+    values = [m.value for m in app.metric]
+    assert values[:5] == values[5:] == batch_values
+
+
+# --- legend and hover chart (probe-tile-legend) ------------------------------
+
+import json  # noqa: E402
+
+
+def _probe_chart_specs(at):
+    return [json.loads(c.proto.spec) for c in at.get("vega_lite_chart")]
+
+
+def _tooltip_fields(spec):
+    return [f["field"] for f in spec["layer"][1]["encoding"]["tooltip"]]
+
+
+def test_single_view_renders_chart_with_legend_and_tile_tooltips(app, no_network):
+    _run_probe(app, _png(w=1008, h=700))
+    assert not app.exception and no_network == []
+    (spec,) = _probe_chart_specs(app)
+    legend = spec["layer"][1]["encoding"]["color"]["legend"]
+    assert legend["orient"] == "bottom" and legend["direction"] == "horizontal"
+    assert spec["autosize"]["type"] == "pad"  # Streamlit keeps our sizing: legend below, not over, the photo
+    assert legend["values"] == [0, 0.25, 0.5, 0.75, 1]
+    assert _tooltip_fields(spec) == ["Probability", "Tiles", "Box (px)"]
+    assert "Hover over the map" in " ".join(c.value for c in app.caption)
+    app.slider(key="single_probe_opacity").set_value(80).run()
+    app.toggle(key="single_probe_outside").set_value(True).run()
+    assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
+    assert len(_probe_chart_specs(app)) == 1
+
+
+def test_batch_chart_has_same_tooltip_values_as_single(app):
+    png = _png(w=1008, h=700)
+    app.file_uploader(key="batch_upload").set_value([("car.png", png, "image/png")])
+    app.run()
+    app.radio(key="batch_choice").set_value("PROBE-DINOv2").run()
+    app.button(key="batch_run").click()
+    app.run()
+    assert not app.exception
+    (batch_spec,) = _probe_chart_specs(app)
+    assert _tooltip_fields(batch_spec) == ["Probability", "Tiles", "Box (px)"]
+    _run_probe(app, png)
+    single_spec, batch_again = _probe_chart_specs(app)
+    assert stubs.PREDICT_CALLS["n"] == 2
+    assert single_spec["layer"][1]["encoding"] == batch_again["layer"][1]["encoding"]
+
+
+def test_padded_image_renders_no_chart(app):
+    _run_probe(app, _png(w=300, h=200))
+    assert not app.exception and _probe_chart_specs(app) == []
