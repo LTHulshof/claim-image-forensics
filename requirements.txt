@@ -10,6 +10,7 @@ streamlit==1.68.0
 pillow==13.0.0
 numpy==2.4.6
 pandas==3.1.2
+pyarrow==26.0.1
 scipy==1.17.1
 tqdm==4.70.2
 opencv-python-headless==5.1.0.95

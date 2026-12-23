@@ -58,3 +58,10 @@ def test_streamlit_config_is_local_and_without_usage_stats():
     config = (REPO / ".streamlit" / "config.toml").read_text()
     assert 'address = "127.0.0.1"' in config
     assert "gatherUsageStats = false" in config
+
+
+def test_pyarrow_is_pinned_for_the_benchmark_parquet_files():
+    import pyarrow
+
+    reqs = (REPO / "requirements.txt").read_text().splitlines()
+    assert f"pyarrow=={pyarrow.__version__}" in reqs

@@ -24,3 +24,8 @@ data/
 *.safetensors
 
 .DS_Store
+
+# Benchmark datasets (scripts/download_datasets.py): never committed
+datasets/
+images/
+labels.csv

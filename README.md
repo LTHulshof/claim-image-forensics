@@ -166,6 +166,26 @@ The benchmark prints load time and memory, per-image time, peak memory, and the 
 - **Genuine photos** (`real/`): CC-licensed damaged-car photographs from Wikimedia Commons, listed with author and licence in [`validation_sources.csv`](validation_sources.csv). Each file is SHA-1-verified, and attribution is written to `ATTRIBUTION.csv`. Wikimedia may rate-limit downloads; run the script again later and it fetches only the missing files.
 - **AI-generated examples** (`fake/`): copied from the DinoLizer repository's `image_examples/`.
 
+## Benchmark datasets
+
+```bash
+.venv/bin/python scripts/download_datasets.py --dry-run     # list the 26 files, download nothing
+.venv/bin/python scripts/download_datasets.py               # download, extract, write labels.csv
+```
+
+The public test sets named in the Smaug-AI-Image-Detector model card, downloaded in this order from Hugging Face, each pinned to a dataset revision and checked against its size:
+
+| Benchmark | Dataset | Files | Size | Licence |
+|---|---|---|---|---|
+| OpenFake Core | `ComplexDataLab/OpenFake` | `core/test-00000-of-00013.parquet` | 5.14 GB | CC BY-NC 4.0 |
+| OpenFake Reddit | `ComplexDataLab/OpenFake` | `reddit/test-00000-of-00005.parquet` | 4.85 GB | CC BY-NC 4.0 |
+| CommunityForensics | `OwensLab/CommunityForensics-Eval` | 24 of the 413 `CompEval` files (listed in the script) | 4.84 GB | CC BY-NC-SA 4.0 |
+
+- **Folders** (in the repository, gitignored): `datasets/<benchmark>/` holds the parquet files, `images/<benchmark>/` the extracted images (original bytes, not re-encoded), and `labels.csv` one row per image (`benchmark, file, label, label_raw, generator, source_parquet, row`; `label` is `real` or `ai`). Use `--root DIR` to put them elsewhere. Expect about 15 GB of downloads and roughly as much again for the images.
+- **Resumable:** a second run skips files and images that are already there and rebuilds `labels.csv`. `--only core|reddit|cf` runs one benchmark, `--download-only` skips extraction.
+- **CommunityForensics selection:** the original list of 24 files was not kept, so the script fixes a new one, chosen by a documented rule from the parquet footers only (`--select-cf` repeats it). It has 8 real and 16 AI files covering all 21 generators: 3,017 images (1,005 real, 2,012 AI), including one file of high-resolution real camera photos.
+- **Licences:** non-commercial use only. This data is for internal research and evaluation; it is never shared with customers or used in a product.
+
 ## Tests
 
 ```bash
