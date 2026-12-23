@@ -25,6 +25,8 @@ and evaluation, never shared with customers or used in a product.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import os
 import sys
 from collections.abc import Callable
@@ -65,6 +67,22 @@ OPENFAKE_FILES = {
 }
 # Chosen once with --select-cf (rule in select_cf); see README "Benchmark datasets".
 CF_FILES: tuple[tuple[str, int], ...] = ()
+
+
+# Columns per schema: image bytes, label, generator.
+COLUMNS = {
+    "openfake": {"image": "image", "label": "label", "generator": "model"},
+    "commfor": {"image": "image_data", "label": "label", "generator": "model_name", "format": "format"},
+}
+LABELS = {
+    "openfake": {"real": "real", "fake": "ai"},
+    "commfor": {0: "real", 1: "ai"},
+}
+EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif", "BMP": "bmp", "TIFF": "tif"}
+LABEL_COLUMNS = ["benchmark", "file", "label", "label_raw", "generator", "source_parquet", "row"]
+BATCH_ROWS = 64
+NOTICE = ("Licences allow non-commercial use only: this data is for internal research and evaluation, "
+          "never shared with customers or used in a product.")
 
 
 @dataclass(frozen=True)
@@ -124,9 +142,116 @@ def download(f: RemoteFile, root: Path, downloader: Callable[..., str] = hf_down
     return target, True
 
 
+class ExtractError(RuntimeError):
+    """A row cannot be turned into an image with a known label; the run stops."""
+
+
+def image_id(parquet: Path, row: int) -> str:
+    return f"{parquet.stem}-{row:06d}"
+
+
+def _extension(data: bytes, declared: str | None = None) -> str:
+    fmt = declared
+    if not fmt:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:     # reads the header only
+            fmt = img.format
+    return EXTENSIONS.get(str(fmt).upper(), str(fmt).lower())
+
+
+def _image_bytes(value) -> bytes:
+    """OpenFake stores {"bytes", "path"} structs, CommunityForensics plain binary."""
+    return value["bytes"] if isinstance(value, dict) else value
+
+
+def extract(parquet: Path, benchmark: Benchmark, root: Path) -> tuple[int, int]:
+    """Write each row's original image bytes to images/<benchmark>/<id>.<ext>; (rows, newly written)."""
+    import pyarrow.parquet as pq
+
+    cols = COLUMNS[benchmark.schema]
+    wanted = [cols["image"]] + ([cols["format"]] if "format" in cols else [])
+    out_dir = root / "images" / benchmark.key
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = {p.stem for p in out_dir.iterdir()}
+    rows = written = 0
+    for batch in pq.ParquetFile(parquet).iter_batches(columns=wanted, batch_size=BATCH_ROWS):
+        table = batch.to_pydict()
+        for i, value in enumerate(table[cols["image"]]):
+            row, rows = rows, rows + 1
+            name = image_id(parquet, row)
+            if name in existing:
+                continue
+            data = _image_bytes(value)
+            if not data:
+                raise ExtractError(f"{parquet.name} row {row}: no image bytes")
+            declared = table[cols["format"]][i] if "format" in cols else None
+            target = out_dir / f"{name}.{_extension(data, declared)}"
+            partial = target.with_suffix(target.suffix + ".part")
+            partial.write_bytes(data)
+            partial.replace(target)            # never leave a half-written image behind
+            written += 1
+    return rows, written
+
+
+def label_rows(parquet: Path, benchmark: Benchmark, root: Path) -> list[dict]:
+    """labels.csv rows for one parquet file, from its label columns only (no image bytes read)."""
+    import pyarrow.parquet as pq
+
+    cols = COLUMNS[benchmark.schema]
+    mapping = LABELS[benchmark.schema]
+    files = {p.stem: p for p in (root / "images" / benchmark.key).glob(f"{parquet.stem}-*")}
+    table = pq.read_table(parquet, columns=[cols["label"], cols["generator"]]).to_pydict()
+    out = []
+    for row, (raw, generator) in enumerate(zip(table[cols["label"]], table[cols["generator"]])):
+        if raw not in mapping:
+            raise ExtractError(f"{parquet.name} row {row}: unknown label {raw!r} (expected one of {list(mapping)})")
+        image = files.get(image_id(parquet, row))
+        out.append({"benchmark": benchmark.key,
+                    "file": image.relative_to(root).as_posix() if image else "",
+                    "label": mapping[raw], "label_raw": raw, "generator": generator,
+                    "source_parquet": parquet.relative_to(root).as_posix(), "row": row})
+    return out
+
+
+def write_labels(root: Path, log=print) -> list[dict]:
+    """Rebuild labels.csv from every benchmark parquet file present under root, in ORDER."""
+    rows = []
+    for f in files():
+        path = f.local(root)
+        if path.exists():
+            rows += label_rows(path, f.benchmark, root)
+    with (root / "labels.csv").open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=LABEL_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    log(f"labels.csv: {len(rows)} rows")
+    return rows
+
+
+def summary(root: Path, rows: list[dict]) -> str:
+    """Per benchmark: files, images, real, AI and bytes; totals; licences and the use notice."""
+    lines = [f"{'Benchmark':<20} {'files':>5} {'images':>7} {'real':>7} {'AI':>7} {'size':>10}"]
+    totals = [0, 0, 0, 0, 0]
+    for key in ORDER:
+        present = [f for f in files(key) if f.local(root).exists()]
+        if not present:
+            continue
+        mine = [r for r in rows if r["benchmark"] == key]
+        real = sum(r["label"] == "real" for r in mine)
+        counts = [len(present), len(mine), real, len(mine) - real, sum(f.size for f in present)]
+        totals = [a + b for a, b in zip(totals, counts)]
+        lines.append(f"{BENCHMARKS[key].name:<20} {counts[0]:>5} {counts[1]:>7} {counts[2]:>7} {counts[3]:>7} "
+                     f"{_gb(counts[4]):>10}")
+    lines.append(f"{'Total':<20} {totals[0]:>5} {totals[1]:>7} {totals[2]:>7} {totals[3]:>7} {_gb(totals[4]):>10}")
+    lines += [f"{b.name}: {b.repo_id} ({b.licence})" for b in BENCHMARKS.values()]
+    lines.append(NOTICE)
+    return "\n".join(lines)
+
+
 def run(root: Path, selected: list[RemoteFile], downloader: Callable[..., str] = hf_download,
         extract_images: bool = True, log=print) -> dict[str, list[Path]]:
-    """Per benchmark in ORDER: download all of its files, then (optionally) extract them."""
+    """Per benchmark in ORDER: download all of its files, then extract them; finally rebuild labels.csv."""
     done: dict[str, list[Path]] = {}
     for key in ORDER:
         group = [f for f in selected if f.benchmark.key == key]
@@ -139,6 +264,12 @@ def run(root: Path, selected: list[RemoteFile], downloader: Callable[..., str] =
             log(f"  {'downloaded' if fetched else 'present   '} {path.name}  {_gb(f.size)}")
             paths.append(path)
         done[key] = paths
+        if extract_images:
+            for path in paths:
+                rows, written = extract(path, BENCHMARKS[key], root)
+                log(f"  extracted {path.name}: {rows} images, {written} new")
+    if extract_images and done:
+        log(summary(root, write_labels(root, log)))
     return done
 
 
