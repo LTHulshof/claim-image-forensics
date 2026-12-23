@@ -58,6 +58,11 @@ class ProbeResult:
         return _sigmoid(max(logits)) if logits else 0.0
 
     @property
+    def max_regular_score(self) -> float:
+        """Highest AI probability of the regular (upstream) tiles only: sigmoid of their maximum logit."""
+        return _sigmoid(max(self.tile_logits)) if self.tile_logits else 0.0
+
+    @property
     def max_tile_score(self) -> float:
         """Kept for the CSV column probe_max_tile_score; now covers edge tiles too."""
         return self.max_local_score

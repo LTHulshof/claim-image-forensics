@@ -211,6 +211,7 @@ def test_result_metrics_cover_regular_and_edge_tiles():
     result.edge_logits = [-2.0, 4.0, -1.0]
     assert result.max_local_score == pytest.approx(1 / (1 + math.exp(-4.0)))
     assert result.max_tile_score == result.max_local_score
+    assert result.max_regular_score == pytest.approx(1 / (1 + math.exp(3.0)))  # edge tiles ignored
     assert (result.tiles_over_05_regular, result.tiles_over_05_edge, result.tiles_over_05) == (0, 1, 1)
     assert result.coverage_pct == pytest.approx(100.0)
     assert result.unanalysed_pct == pytest.approx(100 * 28 / 700)
@@ -219,6 +220,13 @@ def test_result_metrics_cover_regular_and_edge_tiles():
 def test_exact_multiple_has_no_edge_tiles():
     result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
     assert result.edge_boxes == [] and result.edge_logits == [] and result.coverage_pct == 100.0
+    assert result.max_regular_score == result.max_local_score
+
+
+def test_max_regular_score_without_tiles_is_zero():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
+    result.tile_logits, result.edge_logits = [], []
+    assert result.max_regular_score == result.max_local_score == 0.0
 
 
 def test_padded_image_gets_edge_tiles_and_full_coverage():
