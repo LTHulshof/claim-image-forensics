@@ -229,7 +229,8 @@ def test_dry_run_scores_only_its_sample_and_writes_nothing(tmp_path):
 
     lines = []
     eta = bm.dry_run(items, _params(root), factory, log=lines.append)
-    assert calls["n"] == 2 * bm.DRY_RUN_SAMPLE and set(eta) == {"probe", "dinolizer"}
+    sample = len(bm.select(items, limit=bm.DRY_RUN_SAMPLE))      # up to 10 per benchmark
+    assert calls["n"] == 2 * sample and set(eta) == {"probe", "dinolizer"}
     assert "Estimated total" in lines[-1] and not (tmp_path / "out").exists()
 
 
@@ -282,3 +283,31 @@ def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
         c = r["metrics"][model]["all"]["counts"]
         assert c["tp"] + c["fp"] + c["tn"] + c["fn"] == c["scored"] == (pred["model"] == model).sum()
 
+
+
+def test_time_per_image_excludes_its_batch_mates(tmp_path):
+    """Regression: images decoded 4 at a time were timed from their own decode start,
+    so each also counted the prediction time of the images before it."""
+    import time as _time
+
+    root = _big_benchmark(tmp_path / "b", sizes={"core": (2, 2)})
+
+    class Slow:
+        def __init__(self):
+            self.inner = probe_stub()
+
+        def predict(self, image):
+            _time.sleep(0.2)
+            return self.inner.predict(image)
+
+    bm.evaluate(bm.read_labels(root), _params(root, models=["probe"], benchmarks=["core"], image_batch_size=4),
+                lambda k: Slow(), tmp_path / "out", log=lambda *_: None)
+    times = bm.load_predictions(tmp_path / "out" / "predictions.csv")["time_s"]
+    assert times.max() < 0.35 and times.min() >= 0.2
+
+
+def test_resume_note_only_for_images_of_the_same_model(tmp_path):
+    root = _big_benchmark(tmp_path / "b")
+    lines = []
+    bm.evaluate(bm.read_labels(root), _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lines.append)
+    assert not any("resumed" in str(line) for line in lines)

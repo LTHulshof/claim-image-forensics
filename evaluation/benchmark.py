@@ -141,6 +141,7 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
     """
     skip = done_pairs(predictions)
     todo = [i for i in items if (model, i.file) not in skip]
+    resumed = len(items) - len(todo)
     new_file = not predictions.exists()
     start, done = time.perf_counter(), 0
     with predictions.open("a", newline="") as fh:
@@ -153,10 +154,13 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
             for item in chunk:
                 t0 = time.perf_counter()
                 try:
-                    decoded.append((item, *load_benchmark_image(root / item.file), None, t0))
+                    image, fmt = load_benchmark_image(root / item.file)
+                    decoded.append((item, image, fmt, None, time.perf_counter() - t0))
                 except Exception as exc:  # noqa: BLE001 - recorded per image, the run continues
-                    decoded.append((item, None, "", f"decode: {exc}", t0))
-            for item, image, fmt, error, t0 in decoded:
+                    decoded.append((item, None, "", f"decode: {exc}", time.perf_counter() - t0))
+            for item, image, fmt, error, decode_s in decoded:
+                t0 = time.perf_counter()        # this image's own decode + predict time, never its batch-mates'
+
                 row = {"model": model, "benchmark": item.benchmark, "file": item.file, "label": item.label,
                        "generator": item.generator, "format": fmt, "score": "", "prediction": "",
                        "error": error or "", "time_s": "", "peak_mem_mb": ""}
@@ -168,7 +172,7 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
                                    peak_mem_mb=result.run.peak_mem_mb if result.run else "")
                     except Exception as exc:  # noqa: BLE001
                         row["error"] = f"predict: {exc}"
-                row["time_s"] = round(time.perf_counter() - t0, 4)
+                row["time_s"] = round(decode_s + time.perf_counter() - t0, 4)
                 writer.writerow(row)
                 fh.flush()
                 done += 1
@@ -176,8 +180,8 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
                     rate = done / max(time.perf_counter() - start, 1e-9)
                     eta = (len(todo) - done) / rate
                     log(f"  {model} {item.benchmark}: {done}/{len(todo)}  {rate:.2f} img/s  ETA {eta / 60:.1f} min")
-    if skip:
-        log(f"  {model}: {len(items) - len(todo)} images already scored (resumed)")
+    if resumed:
+        log(f"  {model}: {resumed} images already scored (resumed)")
 
 
 def load_predictions(path: Path) -> pd.DataFrame:
@@ -348,7 +352,7 @@ def write_results(out_dir: Path, summary: dict, run: dict, items: list[Item], pr
 
 # --- command line ------------------------------------------------------------
 
-DRY_RUN_SAMPLE = 10
+DRY_RUN_SAMPLE = 10   # images per benchmark
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -406,8 +410,7 @@ def describe(items: list[Item]) -> str:
 def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], log=print) -> dict[str, float]:
     """Time a small seeded sample per model and estimate the full run; nothing is written."""
     log(f"Selection ({len(items)} images):\n{describe(items)}")
-    rng = np.random.default_rng(params["seed"])
-    sample = [items[i] for i in sorted(rng.choice(len(items), min(DRY_RUN_SAMPLE, len(items)), replace=False))]
+    sample = select(items, limit=DRY_RUN_SAMPLE, seed=params["seed"])   # per benchmark: sizes differ a lot
     root, eta = Path(params["root"]), {}
     for model in params["models"]:
         detector = factory(model)
@@ -419,8 +422,12 @@ def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], l
             except Exception as exc:  # noqa: BLE001
                 log(f"  {model}: {item.file}: {exc}")
             seconds.append(time.perf_counter() - t0)
-        eta[model] = float(np.mean(seconds)) * len(items)
-        log(f"  {model}: {np.mean(seconds):.2f} s/image on {len(sample)} images -> about {eta[model] / 3600:.1f} h")
+        per_bench = {}
+        for item, sec in zip(sample, seconds):
+            per_bench.setdefault(item.benchmark, []).append(sec)
+        eta[model] = sum(float(np.mean(per_bench[b])) * sum(i.benchmark == b for i in items) for b in per_bench)
+        detail = ", ".join(f"{b} {np.mean(v):.1f} s" for b, v in per_bench.items())
+        log(f"  {model}: {detail} per image ({len(sample)} sampled) -> about {eta[model] / 3600:.1f} h")
         del detector
         gc.collect()
     log(f"Estimated total: {sum(eta.values()) / 3600:.1f} h (dry run: nothing written)")
