@@ -65,8 +65,37 @@ OPENFAKE_FILES = {
     "core": (("core/test-00000-of-00013.parquet", 5_142_119_947),),
     "reddit": (("reddit/test-00000-of-00005.parquet", 4_853_567_470),),
 }
-# Chosen once with --select-cf (rule in select_cf); see README "Benchmark datasets".
-CF_FILES: tuple[tuple[str, int], ...] = ()
+# Chosen once with --select-cf (rule in select_cf; 2026-12-23). Its output:
+# 24 files, 4.84 GB, 3017 images (1005 real, 2012 AI), 21 generators: DFGAN, Dalle2, Dalle3, DeciDiffusionV2,
+#   FLUX-dev, FLUX-schnell, Firefly_Image2, Firefly_Image3, GALIP, Hourglass, IdeogramV1, IdeogramV2, Imagen3,
+#   LCM_lora_sdv15, LCM_lora_sdxl, LCM_lora_ssd1b, MidjourneyV5_2, MidjourneyV6_1, kandinsky_2_2,
+#   kvikontent_midjourney_v6, stable_cascade
+CF_FILES: tuple[tuple[str, int], ...] = (
+    ("data/CompEval-00004-of-00413.parquet", 14_729_915),   # 125 AI, DFGAN
+    ("data/CompEval-00008-of-00413.parquet", 13_455_088),   # 125 real, MidjourneyV6_1
+    ("data/CompEval-00016-of-00413.parquet", 193_507_834),   # 125 AI, stable_cascade
+    ("data/CompEval-00062-of-00413.parquet", 211_495_434),   # 125 AI, LCM_lora_sdxl
+    ("data/CompEval-00107-of-00413.parquet", 173_642_142),   # 126 real, Hourglass
+    ("data/CompEval-00126-of-00413.parquet", 128_469_757),   # 126 AI, GALIP/Hourglass
+    ("data/CompEval-00131-of-00413.parquet", 9_870_082),   # 126 real, FLUX-dev
+    ("data/CompEval-00143-of-00413.parquet", 111_543_244),   # 126 AI, FLUX-schnell/IdeogramV2
+    ("data/CompEval-00174-of-00413.parquet", 175_343_096),   # 126 AI, Imagen3
+    ("data/CompEval-00181-of-00413.parquet", 68_427_274),   # 126 AI, Firefly_Image2
+    ("data/CompEval-00199-of-00413.parquet", 80_631_919),   # 125 real, Firefly_Image3/LCM_lora_ssd1b
+    ("data/CompEval-00215-of-00413.parquet", 61_746_760),   # 126 AI, kvikontent_midjourney_v6
+    ("data/CompEval-00222-of-00413.parquet", 2_277_585_306),   # 126 real, Dalle3/kvikontent_midjourney_v6
+    ("data/CompEval-00227-of-00413.parquet", 211_554_209),   # 126 AI, Dalle3
+    ("data/CompEval-00233-of-00413.parquet", 10_914_386),   # 126 real, IdeogramV2
+    ("data/CompEval-00242-of-00413.parquet", 114_020_303),   # 126 AI, kandinsky_2_2
+    ("data/CompEval-00248-of-00413.parquet", 209_023_164),   # 126 AI, Dalle2
+    ("data/CompEval-00251-of-00413.parquet", 206_458_988),   # 126 AI, Dalle2
+    ("data/CompEval-00252-of-00413.parquet", 210_404_685),   # 126 AI, Dalle2
+    ("data/CompEval-00317-of-00413.parquet", 74_072_188),   # 126 AI, Dalle3/DeciDiffusionV2
+    ("data/CompEval-00363-of-00413.parquet", 44_781_350),   # 126 AI, LCM_lora_sdv15
+    ("data/CompEval-00369-of-00413.parquet", 14_821_096),   # 126 real, MidjourneyV5_2
+    ("data/CompEval-00408-of-00413.parquet", 207_598_221),   # 125 AI, IdeogramV1
+    ("data/CompEval-00412-of-00413.parquet", 15_725_746),   # 125 real, IdeogramV1
+)
 
 
 # Columns per schema: image bytes, label, generator.
@@ -273,6 +302,112 @@ def run(root: Path, selected: list[RemoteFile], downloader: Callable[..., str] =
     return done
 
 
+# --- CommunityForensics file selection (--select-cf) ------------------------
+
+CF_COUNT = 24
+CF_REAL_SHARE = 1 / 3            # 8 real files and 16 AI files
+CF_LARGE_REAL = 1                # of which 1 file of high-resolution camera photos (>= 1 GB)
+CF_LARGE_BYTES = 1e9
+CF_TARGET_BYTES = (4e9, 6e9)
+
+
+def _file_number(path: str) -> int:
+    return int(Path(path).stem.split("-")[1])
+
+
+def _pick(group: list[dict], want: int, covered: set[str]) -> list[dict]:
+    """`want` files from `group` (already in preference order), new generators first."""
+    picked: list[dict] = []
+    for new_only in (True, False):
+        for f in group:
+            if len(picked) == want:
+                break
+            if f in picked or (new_only and set(f["generators"]) <= covered):
+                continue
+            picked.append(f)
+            covered |= set(f["generators"])
+    if len(picked) < want:
+        raise ValueError(f"only {len(picked)} of {want} files available")
+    return picked
+
+
+def select_cf(footers: list[dict], n: int = CF_COUNT, target: tuple[float, float] = CF_TARGET_BYTES) -> list[dict]:
+    """The rule behind CF_FILES, applied to parquet footers (path, size, label_min/max, generators).
+
+    - Only files with a single label are used: real (label max 0) and AI (label min 1).
+    - n/3 real files and the rest AI, so about a third of the images are real.
+    - The other files come first: those whose size is closest to (middle of target) / n.
+      Ties go by file number. A file with a generator not yet chosen beats one without,
+      so the selection covers as many generators as possible.
+    - Then one real file is a large one (>= 1 GB: high-resolution camera photos): the one
+      that brings the total closest to the middle of target (new generators first).
+    - The total must fall inside `target`, else the rule fails loudly.
+
+    Decided in the tracker (benchmark-datasets, q1 = a): without the large real file the
+    selection is only about 2.7 GB, because AI files are at most about 220 MB.
+    """
+    each = sum(target) / 2 / n
+    by_fit = sorted(footers, key=lambda f: (abs(f["size"] - each), _file_number(f["path"])))
+    real = [f for f in by_fit if f["label_max"] == 0 and f["size"] < CF_LARGE_BYTES]
+    ai = [f for f in by_fit if f["label_min"] == 1]
+    n_real = round(n * CF_REAL_SHARE)
+    covered: set[str] = set()
+    chosen = _pick(real, n_real - CF_LARGE_REAL, covered)
+    chosen += _pick(ai, n - n_real, covered)
+    rest = sum(target) / 2 - sum(f["size"] for f in chosen)
+    large_real = sorted((f for f in footers if f["label_max"] == 0 and f["size"] >= CF_LARGE_BYTES),
+                        key=lambda f: (abs(f["size"] - rest), _file_number(f["path"])))
+    chosen += _pick(large_real, CF_LARGE_REAL, covered)
+    total = sum(f["size"] for f in chosen)
+    if not target[0] <= total <= target[1]:
+        raise ValueError(f"selection is {_gb(total)}, outside {_gb(int(target[0]))}-{_gb(int(target[1]))}")
+    return sorted(chosen, key=lambda f: _file_number(f["path"]))
+
+
+def read_cf_footers(workers: int = 8) -> list[dict]:
+    """Footer facts for every CompEval file at the pinned revision; reads metadata only, no image data."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    os.environ["HF_HUB_OFFLINE"] = "0"
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    base = f"datasets/{COMMFOR}@{COMMFOR_REVISION}/data"
+    entries = sorted((e for e in fs.ls(base, detail=True) if e["name"].endswith(".parquet")),
+                     key=lambda e: e["name"])
+
+    def footer(entry: dict) -> dict:
+        with fs.open(entry["name"], "rb", block_size=1 << 16) as fh:
+            meta = pq.ParquetFile(fh).metadata
+        names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+        labels, generators = [], set()
+        for g in range(meta.num_row_groups):
+            group = meta.row_group(g)
+            stats = group.column(names.index("label")).statistics
+            labels += [stats.min, stats.max]
+            gen = group.column(names.index("model_name")).statistics
+            generators |= {gen.min, gen.max}
+        return {"path": "data/" + entry["name"].rsplit("/", 1)[1], "size": entry["size"], "rows": meta.num_rows,
+                "label_min": min(labels), "label_max": max(labels), "generators": sorted(generators)}
+
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(footer, entries))
+
+
+def print_cf_selection(chosen: list[dict], out=sys.stdout) -> None:
+    rows = sum(f["rows"] for f in chosen)
+    real = sum(f["rows"] for f in chosen if f["label_max"] == 0)
+    generators = sorted({g for f in chosen for g in f["generators"]})
+    print(f"# {len(chosen)} files, {_gb(sum(f['size'] for f in chosen))}, {rows} images "
+          f"({real} real, {rows - real} AI), {len(generators)} generators: {', '.join(generators)}", file=out)
+    print("CF_FILES = (", file=out)
+    for f in chosen:
+        print(f'    ("{f["path"]}", {f["size"]:_}),   # {f["rows"]} {"real" if f["label_max"] == 0 else "AI"}, '
+              f'{"/".join(f["generators"])}', file=out)
+    print(")", file=out)
+
+
 def _gb(n: int) -> str:
     return f"{n / 1e9:.2f} GB"
 
@@ -297,6 +432,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.select_cf:
+        print_cf_selection(select_cf(read_cf_footers()))
+        return 0
     selected = files(args.only)
     if args.dry_run:
         dry_run(selected)

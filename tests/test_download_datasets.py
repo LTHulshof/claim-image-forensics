@@ -243,3 +243,68 @@ def test_summary_counts_real_and_ai_per_benchmark(tiny):
     assert core.split()[2:6] == ["1", "3", "1", "2"]
     total = next(line for line in text.splitlines() if line.startswith("Total"))
     assert total.split()[1:5] == ["3", "9", "4", "5"]
+
+
+# --- CommunityForensics selection (--select-cf) -------------------------------
+
+def _footer(i, size_mb, label, generator):
+    lo, hi = (0, 0) if label == "real" else (1, 1) if label == "ai" else (0, 1)
+    return {"path": f"data/CompEval-{i:05d}-of-00413.parquet", "size": int(size_mb * 1e6), "rows": 125,
+            "label_min": lo, "label_max": hi, "generators": [generator]}
+
+
+@pytest.fixture
+def footers():
+    out, i = [], 0
+    for g in range(10):                                   # 10 generators
+        for _ in range(4):
+            out.append(_footer(i, 150 + (i % 7) * 10, "ai", f"gen{g}")); i += 1
+        for _ in range(2):
+            out.append(_footer(i, 8 + i % 3, "real", f"gen{g}")); i += 1
+        out.append(_footer(i, 2000 + g * 100, "real", f"gen{g}")); i += 1   # large high-resolution real file
+        out.append(_footer(i, 120, "mixed", f"gen{g}")); i += 1
+    return out
+
+
+def test_selection_has_24_files_within_target_with_8_real_including_one_large(footers):
+    chosen = dd.select_cf(footers)
+    assert len(chosen) == 24 and len({f["path"] for f in chosen}) == 24
+    assert 4e9 <= sum(f["size"] for f in chosen) <= 6e9
+    real = [f for f in chosen if f["label_max"] == 0]
+    assert len(real) == 8 and sum(f["size"] >= dd.CF_LARGE_BYTES for f in real) == 1
+    assert all(f["label_min"] == f["label_max"] for f in chosen)          # no mixed-label files
+    assert [f["path"] for f in chosen] == sorted(f["path"] for f in chosen)
+
+
+def test_selection_prefers_new_generators_and_is_deterministic(footers):
+    chosen = dd.select_cf(footers)
+    assert {g for f in chosen for g in f["generators"]} == {f"gen{g}" for g in range(10)}
+    assert dd.select_cf(list(reversed(footers))) == chosen
+
+
+def test_selection_outside_the_size_target_fails_loudly(footers):
+    small = [f for f in footers if f["size"] < dd.CF_LARGE_BYTES or f["label_max"] != 0]
+    with pytest.raises(ValueError, match="only 0 of 1 files available"):
+        dd.select_cf(small)
+    with pytest.raises(ValueError, match="outside"):
+        dd.select_cf(footers, target=(9e9, 10e9))
+
+
+def test_printed_selection_is_valid_python_for_cf_files(footers):
+    out = io.StringIO()
+    dd.print_cf_selection(dd.select_cf(footers), out=out)
+    text = out.getvalue()
+    assert text.startswith("# 24 files, ") and "real" in text.splitlines()[0]
+    namespace = {}
+    exec("\n".join(line for line in text.splitlines() if not line.startswith("#")), namespace)
+    assert len(namespace["CF_FILES"]) == 24
+
+
+def test_hard_coded_cf_files_match_the_documented_selection():
+    assert len(dd.CF_FILES) == 24
+    assert 4e9 <= sum(size for _, size in dd.CF_FILES) <= 6e9
+    assert all(path.startswith("data/CompEval-") and path.endswith("-of-00413.parquet") for path, _ in dd.CF_FILES)
+    assert len({path for path, _ in dd.CF_FILES}) == 24
+    out = io.StringIO()
+    dd.dry_run(dd.files(), out=out)
+    assert out.getvalue().count(".parquet") == 26 and "26 files" in out.getvalue()
