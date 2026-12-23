@@ -229,8 +229,11 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
 
 - **Datasets:** `--core`, `--reddit`, `--cf`; without any of them, all three run. `--limit N --seed S` takes a reproducible sample of N images per benchmark with the same real/AI ratio.
 - **Models:** `--models probe,dinolizer` (default both). PROBE runs over all selected images first, then DinoLizer.
-  - The PROBE score is the upstream `P(AI-generated)`.
-  - The DinoLizer score is its highest local AI probability, a proxy, because DinoLizer is a localisation model.
+  - PROBE gets three image scores from the same tiles, each with its own full set of metrics:
+    - `mean`: the upstream `P(AI-generated)`, the sigmoid of the mean regular-tile logit. This is also the `score` / `prediction` column.
+    - `max_regular`: the highest probability of a regular 336 px tile (the upstream grid).
+    - `max_all`: the highest probability over the regular and the edge tiles, as the app's "Highest local AI probability". Edge tiles cover the right and bottom strips the regular grid drops; they never count in the mean.
+  - The DinoLizer score (`max`) is its highest local AI probability, a proxy, because DinoLizer is a localisation model.
 - **Other options:** `--threshold` (default 0.5, upstream's), `--device`, `--dtype` and the batch sizes, as in the app.
 - **Duration:** time grows with image size, because both models analyse the full resolution. A small measurement on a MacBook Air (MPS, 5 images per benchmark) gave a median of 1.4 s per image for PROBE (mean 2.3 s) and 4.9 s for DinoLizer (mean 12 s, up to 85 s for a high-resolution photo). That extrapolates to roughly 9 h for PROBE and 2 days for DinoLizer on all 17,257 images. `--dry-run` times up to 10 images per benchmark and estimates each benchmark separately. Use `--limit` for quick runs, and `--resume` after an interruption: images already scored are skipped, and changed parameters are refused.
 - **Output** in `results/benchmark-<UTC>/` (gitignored):
@@ -240,8 +243,11 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
     - model checkpoints with SHA-256 and upstream commits;
     - dataset repos, revisions, parquet files, and counts per label and image format;
     - environment, git commit and timing.
-  - `metrics.csv`: the same metrics as a flat table.
-  - `predictions.csv`: one row per image and model: score, prediction, error and time.
+  - `metrics.csv`: the same metrics as a flat table, one row per model, score (`aggregation`) and benchmark.
+  - `predictions.csv`: one row per image and model: score, prediction, error and time. PROBE rows also have the tile counts (`n_tiles_regular`, `n_tiles_edge`), `coverage_pct` (share of pixels inside a tile) and `score_` / `prediction_` columns for `mean`, `max_regular` and `max_all`.
+  - `tiles.csv` (PROBE): one row per tile: file, label, generator, tile index, kind (`regular`, `right`, `bottom`, `corner`), pixel box, logit and probability. Regular tiles come first in upstream order, then the edge tiles. Boxes are in the pixels PROBE tiles; for an image smaller than a tile (`padded` = 1) that is the repeated image. It grows with image size: a 130 MP photo alone gives about 1,100 rows.
+
+  Runs written before the tile scores (no `tiles.csv`, no `score_` columns) cannot be resumed; start a new `--out`.
 - **Metrics:**
   - counts and the confusion matrix;
   - accuracy, precision, recall, F1, specificity, false positive and false negative rate, balanced accuracy and MCC at the threshold;
@@ -250,7 +256,8 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
   - the F1-optimal threshold (reported only, never applied);
   - Brier score and mean score per class;
   - recall per generator and false positive rate per real source;
-  - mean and p95 time and peak memory.
+  - mean and p95 time and peak memory;
+  - mean PROBE coverage.
 
   A metric that is undefined for a slice (for example AUC with one class) is `null`.
 - **Decoding:** images are decoded to RGB pixels; metadata (such as C2PA manifests) is never used. TIFF, WebP and GIF (first frame) are decoded for the benchmark only; the app still accepts JPEG and PNG. Images that fail are recorded with their error and excluded from the metrics.
