@@ -29,3 +29,4 @@ data/
 datasets/
 images/
 labels.csv
+results/
