@@ -133,3 +133,70 @@ def test_benchmark_dry_run_writes_nothing_and_the_run_writes_results(stub_models
     again = notebook.run_benchmark(session, tmp_path / "out", root, ["core", "cf"], ["probe"])   # resumes
     pd.testing.assert_frame_equal(again.drop(columns=["time_mean_s", "time_p95_s", "peak_mem_mb"]),
                                   table.drop(columns=["time_mean_s", "time_p95_s", "peak_mem_mb"]))
+
+
+# --- the notebook itself -------------------------------------------------------------
+
+import json  # noqa: E402
+
+NOTEBOOK = REPO / "notebooks" / "runtool.ipynb"
+PARAMETERS = ["SOURCE", "MODELS", "DEVICE", "DTYPE", "IMAGE_BATCH_SIZE", "PROBE_PATCH_BATCH_SIZE",
+              "DINOLIZER_WINDOW_BATCH_SIZE", "IMAGE_PATH", "PROBE_OPACITY", "PROBE_SHOW_OUTSIDE", "DINOLIZER_KIND",
+              "DINOLIZER_OPACITY", "REGION_ORDER", "FOLDER_PATH", "DETAIL_INDEX", "DATASET_PATH", "BENCHMARK_ROOT",
+              "BENCHMARKS", "BENCHMARK_MODELS", "LIMIT", "SEED", "THRESHOLD", "BENCHMARK_OUT", "OUT_DIR"]
+
+
+def _code_cells():
+    nb = json.loads(NOTEBOOK.read_text())
+    return [c for c in nb["cells"] if c["cell_type"] == "code"], nb
+
+
+def test_notebook_is_committed_without_outputs():
+    cells, nb = _code_cells()
+    assert all(c["outputs"] == [] and c["execution_count"] is None for c in cells)
+    assert nb["nbformat"] == 4
+
+
+def test_parameters_cell_defines_every_parameter_and_the_other_cells_stay_short():
+    cells, _ = _code_cells()
+    namespace = {}
+    exec("".join(cells[1]["source"]), namespace)                    # cell 0 finds the repository root
+    assert [p for p in PARAMETERS if p not in namespace] == []
+    assert namespace["SOURCE"] == "public" and namespace["DEVICE"] == "auto"
+    for cell in cells[:1] + cells[2:]:
+        lines = [l for l in "".join(cell["source"]).splitlines() if l.strip()]
+        assert len(lines) <= 5, lines
+        assert "def " not in "".join(cell["source"]) and "class " not in "".join(cell["source"])
+
+
+def test_every_section_runs_in_order_with_stub_models(stub_models, dataset_tree, tmp_path, monkeypatch):
+    from test_benchmark_eval import _big_benchmark
+
+    monkeypatch.chdir(REPO / "notebooks")                            # as VS Code starts it; restored afterwards
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    for i, (w, h) in enumerate([(1008, 700), (600, 520)]):
+        stubs.image(w, h, seed=i).save(folder / f"p{i}.png")
+    bench = _big_benchmark(tmp_path / "bench", sizes={"core": (2, 2), "reddit": (1, 1), "cf": (1, 2)})
+    overrides = {"FOLDER_PATH": str(folder), "DATASET_PATH": str(dataset_tree), "BENCHMARK_ROOT": str(bench),
+                 "OUT_DIR": str(tmp_path / "out"), "BENCHMARK_OUT": str(tmp_path / "out" / "bench"),
+                 "LIMIT": None, "DEVICE": "cpu"}
+    cells, _ = _code_cells()
+    shown = []
+    namespace = {"display": lambda *objs: shown.extend(objs)}
+    for i, cell in enumerate(cells):
+        exec("".join(cell["source"]), namespace)
+        if i == 1:
+            namespace.update(overrides)
+    assert {"folder.csv", "dataset.csv", "dataset_summary.csv"} <= {p.name for p in (tmp_path / "out").iterdir()}
+    assert (tmp_path / "out" / "bench" / "metrics.csv").exists()
+    assert len(namespace["folder_table"]) == 2 and namespace["image"].size == (1008, 700)   # DETAIL_INDEX 0
+    assert namespace["probe_metrics"]["Tiles > 0.5"].endswith("/ 9") and len(namespace["dataset_table"]) == 8
+    assert namespace["session"].detectors == {}                     # the last cell freed the models
+
+    # A changed parameter is used on re-run, without a new kernel: only PROBE for the folder.
+    namespace["MODELS"] = ["probe"]
+    exec("".join(cells[2]["source"]), namespace)                    # setup again
+    exec("".join(cells[6]["source"]), namespace)                    # folder
+    table = namespace["folder_table"]
+    assert table["probe_score"].ne("").all() and table["dinolizer_max"].eq("").all()

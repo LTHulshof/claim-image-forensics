@@ -80,10 +80,20 @@ class Session:
 
 # --- single image ------------------------------------------------------------
 
+FOLDER_SUFFIXES = (".jpg", ".jpeg", ".png")
+
 
 def load(path) -> Image.Image:
     """An image file as the app loads it: JPEG or PNG, EXIF orientation applied, RGB."""
-    return images.load_image(Path(path).read_bytes())
+    return images.load_image(Path(path).expanduser().read_bytes())
+
+
+def first_image(folder) -> Path:
+    """The first JPEG/PNG in `folder` by name: the default single image of the notebook."""
+    found = sorted(p for p in Path(folder).expanduser().iterdir() if p.suffix.lower() in FOLDER_SUFFIXES)
+    if not found:
+        raise FileNotFoundError(f"no JPEG or PNG images in {folder}")
+    return found[0]
 
 
 def probe_metrics(result) -> dict:
@@ -108,6 +118,7 @@ def probe_report(session: Session, image: Image.Image, opacity: float = 0.5,
 
     The overlay is None for a repeat-padded image (smaller than a tile), as in the app.
     """
+    session.ensure(["probe"])
     result = session.detector("probe").predict(image)
     picture = tiles.tile_overlay(image, image.size, result, opacity, show_outside_upstream)
     return probe_metrics(result), picture, pd.DataFrame(tiles.tile_table(result))
@@ -129,15 +140,13 @@ def dinolizer_metrics(result) -> dict:
 def dinolizer_report(session: Session, image: Image.Image, kind: str = "heatmap", opacity: float = 0.5,
                      order_by: str = "peak") -> tuple[dict, Image.Image, pd.DataFrame]:
     """(metrics, heatmap or mask overlay, region table) for one image, as in the app's DinoLizer view."""
+    session.ensure(["dinolizer"])
     result = session.detector("dinolizer").predict(image)
     picture = overlay.overlay(image, result.heatmap, result.mask, kind, opacity)
     return dinolizer_metrics(result), picture, pd.DataFrame(regions.region_table(result.regions, order_by))
 
 
 # --- folder, labelled dataset and benchmarks -----------------------------------
-
-FOLDER_SUFFIXES = (".jpg", ".jpeg", ".png")
-
 
 def run_folder(session: Session, folder, out_dir, models=None) -> tuple[pd.DataFrame, list]:
     """Every JPEG/PNG in `folder` (not recursive) through the app's batch code.
@@ -147,7 +156,7 @@ def run_folder(session: Session, folder, out_dir, models=None) -> tuple[pd.DataF
     """
     from forensics import batch
 
-    files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in FOLDER_SUFFIXES)
+    files = sorted(p for p in Path(folder).expanduser().iterdir() if p.suffix.lower() in FOLDER_SUFFIXES)
     detectors = session.ensure(models or list(session.detectors))
     items = batch.process([(p.name, p.read_bytes()) for p in files], detectors,
                           session.settings.image_batch_size)
@@ -170,7 +179,7 @@ def run_dataset(session: Session, dataset, out_dir, models=None) -> tuple[pd.Dat
     from evaluation import run as evaluation_run
     from evaluation.dataset import scan
 
-    found = scan(Path(dataset))
+    found = scan(Path(dataset).expanduser())
     for note in [f"no {name}/ folder, skipped" for name in found.missing] + list(found.notes):
         session.log(f"note: {note}")
     detectors = session.ensure(models or list(session.detectors))
@@ -187,7 +196,7 @@ def run_dataset(session: Session, dataset, out_dir, models=None) -> tuple[pd.Dat
 def _benchmark_params(session: Session, root, benchmarks, models, limit, seed, threshold) -> dict:
     from evaluation import benchmark as bm
 
-    argv = ["--root", str(root), "--models", ",".join(models), "--seed", str(seed),
+    argv = ["--root", str(Path(root).expanduser()), "--models", ",".join(models), "--seed", str(seed),
             "--threshold", str(threshold), "--dtype", session.settings.dtype,
             "--image-batch-size", str(session.settings.image_batch_size),
             "--probe-patch-batch-size", str(session.settings.probe_patch_batch_size),
@@ -226,7 +235,7 @@ def run_benchmark(session: Session, out_dir, root=".", benchmarks=(), models=("p
     gates.require_for_source("public")
     params = _benchmark_params(session, root, benchmarks, models, limit, seed, threshold)
     session.ensure(params["models"])
-    out = Path(out_dir)
+    out = Path(out_dir).expanduser()
     resume = (out / "predictions.csv").exists()
     summary = bm.evaluate(_benchmark_items(params), params, session.detector, out, resume=resume, log=session.log)
     session.log(bm.headline(summary))
