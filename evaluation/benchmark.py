@@ -125,6 +125,8 @@ PROBE_AGGREGATIONS: dict[str, Callable] = {
     "mean": lambda result: result.score,                       # sigmoid of the mean regular-tile logit
     "max_regular": lambda result: result.max_regular_score,    # highest regular-tile probability
     "max_all": lambda result: result.max_local_score,          # highest probability incl. edge tiles
+    "weighted": lambda result: result.weighted_score,          # pixel-weighted score, whole image
+    "avg_prob_weighted": lambda result: result.average_tile_probability,  # pixel-weighted mean probability
 }
 AGGREGATIONS = {"probe": tuple(PROBE_AGGREGATIONS), "dinolizer": ("max",)}
 PRED_COLUMNS = ["model", "benchmark", "file", "label", "generator", "format", "score", "prediction",
@@ -133,7 +135,7 @@ PRED_COLUMNS = ["model", "benchmark", "file", "label", "generator", "format", "s
 NUMERIC_COLUMNS = ("score", "time_s", "peak_mem_mb", "n_tiles_regular", "n_tiles_edge", "coverage_pct",
                    *(f"score_{a}" for a in PROBE_AGGREGATIONS))
 TILE_COLUMNS = ["model", "benchmark", "file", "label", "generator", "tile", "kind", "x0", "y0", "x1", "y1",
-                "logit", "probability", "padded"]
+                "logit", "probability", "padded", "weight"]
 PROGRESS_EVERY = 25
 # Parameters that must match to resume a run.
 RESUME_KEYS = ("root", "benchmarks", "models", "limit", "seed", "threshold", "device", "dtype",
@@ -169,8 +171,9 @@ def tile_rows(item: Item, result) -> list[dict]:
     size = result.tile_size
     return [{"model": "probe", "benchmark": item.benchmark, "file": item.file, "label": item.label,
              "generator": item.generator, "tile": n, "kind": kind, "x0": x, "y0": y, "x1": x + size,
-             "y1": y + size, "logit": logit, "probability": _sigmoid(logit), "padded": int(result.padded)}
-            for n, (x, y, kind, logit) in enumerate(result.all_tiles)]
+             "y1": y + size, "logit": logit, "probability": _sigmoid(logit), "padded": int(result.padded),
+             "weight": weight}
+            for n, ((x, y, kind, logit), weight) in enumerate(zip(result.all_tiles, result.tile_weights))]
 
 
 def trim_tiles(tiles: Path, done: set[tuple[str, str]]) -> None:
@@ -311,11 +314,19 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
 UPSTREAM_KEYS = {"probe": "PROBE", "dinolizer": "DINOLIZER"}
 NOTES = {
     "labels": "1 = AI-generated (positive), 0 = real.",
-    "probe_score": "PROBE-DINOv2, three image scores from the same tiles: mean = upstream P(AI-generated), "
+    "probe_score": "PROBE-DINOv2, five image scores from the same tiles: mean = upstream P(AI-generated), "
                    "sigmoid of the mean regular-tile logit (the 'score' column); max_regular = highest "
-                   "regular-tile probability; max_all = highest probability over regular and edge tiles.",
+                   "regular-tile probability; max_all = highest probability over regular and edge tiles; "
+                   "weighted = pixel-weighted score over all tiles; avg_prob_weighted = pixel-weighted mean "
+                   "tile probability (see pixel_weights).",
     "edge_tiles": "Edge tiles (our addition) cover the right/bottom strips the regular 336 px grid drops; "
-                  "they count only in max_all, never in the mean. Every tile is in tiles.csv.",
+                  "they count in max_all, weighted and avg_prob_weighted, never in the mean. Every tile is in "
+                  "tiles.csv.",
+    "pixel_weights": "weighted = sigmoid of the mean logit over all tiles and avg_prob_weighted = mean tile "
+                     "probability, each tile weighted by the share of its pixels no earlier tile covers "
+                     "(regular 1, right r/336, bottom b/336, corner rb/336^2; the weight column of tiles.csv), "
+                     "so every pixel counts once. Our construction, information only: PROBE was trained and "
+                     "evaluated with the mean.",
     "dinolizer_score": "DinoLizer: highest local AI probability of its full-resolution map, used as an "
                        "image-level proxy; DinoLizer is a localisation model.",
     "threshold": "Predictions use the threshold in parameters; best_f1_threshold is reported only, never applied.",
@@ -518,7 +529,7 @@ def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], l
 
 
 def headline(summary: dict) -> str:
-    lines = [f"{'model':<10} {'score':<12} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} "
+    lines = [f"{'model':<10} {'score':<17} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} "
              f"{'AUC':>6} {'R@5%FPR':>8} {'cover%':>7}"]
 
     def f(v):
@@ -529,7 +540,7 @@ def headline(summary: dict) -> str:
             for agg, sets in aggs.items():
                 g = sets[name]
                 cover = "    n/a" if g.get("coverage_mean_pct") is None else f"{g['coverage_mean_pct']:7.1f}"
-                lines.append(f"{model:<10} {agg:<12} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} "
+                lines.append(f"{model:<10} {agg:<17} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} "
                              f"{f(g['precision'])} {f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   "
                              f"{f(g['recall_at_fpr_5pct'])} {cover}")
     return "\n".join(lines)

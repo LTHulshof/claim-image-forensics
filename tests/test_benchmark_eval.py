@@ -141,7 +141,7 @@ def test_default_run_scores_both_models_probe_first(tmp_path):
     assert list(pred["model"].unique()) == ["probe", "dinolizer"]
     assert len(pred) == 2 * len(items) and (pred["error"] == "").all()
     assert list(summary) == ["probe", "dinolizer"]
-    assert list(summary["probe"]) == ["mean", "max_regular", "max_all"] and list(summary["dinolizer"]) == ["max"]
+    assert list(summary["probe"]) == ["mean", "max_regular", "max_all", "weighted", "avg_prob_weighted"] and list(summary["dinolizer"]) == ["max"]
     assert list(summary["probe"]["mean"]) == ["core", "reddit", "cf", "all"]
     assert set(pred["format"]) == {"JPEG"}
 
@@ -161,7 +161,7 @@ def test_decode_error_is_recorded_and_excluded(tmp_path):
     pred = bm.load_predictions(tmp_path / "out" / "predictions.csv")
     bad = pred[pred["file"] == "images/core/p-000000.jpg"].iloc[0]
     assert bad["error"].startswith("decode:") and pd.isna(bad["score"])
-    for agg in ("mean", "max_regular", "max_all"):
+    for agg in bm.PROBE_AGGREGATIONS:
         assert summary["probe"][agg]["core"]["counts"]["errors"] == 1
         assert summary["probe"][agg]["core"]["counts"]["scored"] == 7
 
@@ -267,8 +267,8 @@ def test_results_json_has_metrics_parameters_and_provenance(tmp_path):
     assert r["environment"]["git_commit"] and "torch" in r["environment"]["packages"]
     assert r["timing"]["duration_s"] >= 0 and "internal research" in r["notes"]["licence"]
     assert set(r["metrics"]) == {"probe", "dinolizer"} and list(r["metrics"]["probe"]["mean"]) == ["core", "cf", "all"]
-    assert list(r["metrics"]["probe"]) == ["mean", "max_regular", "max_all"] and list(r["metrics"]["dinolizer"]) == ["max"]
-    assert "max_all" in r["notes"]["probe_score"]
+    assert list(r["metrics"]["probe"]) == ["mean", "max_regular", "max_all", "weighted", "avg_prob_weighted"] and list(r["metrics"]["dinolizer"]) == ["max"]
+    assert "max_all" in r["notes"]["probe_score"] and "every pixel counts once" in r["notes"]["pixel_weights"]
 
 
 def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
@@ -277,7 +277,7 @@ def test_metrics_csv_and_predictions_agree_with_results_json(tmp_path):
     bm.evaluate(items, _params(root), lambda k: STUBS[k](), tmp_path / "out", log=lambda *_: None)
     r = json.loads((tmp_path / "out" / "results.json").read_text())
     table = pd.read_csv(tmp_path / "out" / "metrics.csv")
-    assert len(table) == (3 + 1) * 4                               # (3 PROBE scores + DinoLizer) x (3 sets + all)
+    assert len(table) == (5 + 1) * 4                               # (5 PROBE scores + DinoLizer) x (3 sets + all)
     assert list(table.columns[:3]) == ["model", "aggregation", "benchmark"]
     for row in table.to_dict("records"):
         g = r["metrics"][row["model"]][row["aggregation"]][row["benchmark"]]
@@ -382,7 +382,7 @@ def test_three_probe_scores_match_the_tiles(tmp_path):
     assert with_edges["coverage_pct"] == pytest.approx(100.0)
     assert exact["n_tiles_edge"] == 0 and exact["score_max_all"] == exact["score_max_regular"]
     assert (pred["score"] == pred["score_mean"]).all()
-    for agg in ("mean", "max_regular", "max_all"):
+    for agg in bm.PROBE_AGGREGATIONS:
         assert list(pred[f"prediction_{agg}"].astype(int)) == list((pred[f"score_{agg}"] > 0.5).astype(int))
     for _, row in pred.iterrows():
         assert row["score_max_all"] == pytest.approx(tiles[tiles["file"] == row["file"]]["probability"].max())
@@ -443,8 +443,24 @@ def test_headline_shows_the_three_probe_scores_per_set(tmp_path):
     summary = bm.evaluate(bm.read_labels(root), _params(root), lambda k: STUBS[k](), tmp_path / "out",
                           log=lambda *_: None)
     lines = bm.headline(summary).splitlines()
-    assert "cover%" in lines[0] and len(lines) == 1 + (3 + 1) * 4
+    assert "cover%" in lines[0] and len(lines) == 1 + (5 + 1) * 4
     core = [line.split()[:3] for line in lines[1:] if line.split()[2] == "core"]
     assert core == [["probe", "mean", "core"], ["probe", "max_regular", "core"], ["probe", "max_all", "core"],
+                    ["probe", "weighted", "core"], ["probe", "avg_prob_weighted", "core"],
                     ["dinolizer", "max", "core"]]
     assert lines[1].split()[-1] == "100.0" and lines[-1].split()[-1] == "n/a"
+
+
+# --- pixel-weighted scores (probe-weighted-scores) ------------------------------
+
+def test_pixel_weighted_scores_and_tile_weights(tmp_path):
+    pred, tiles = _run_known(tmp_path, [(1100, 800), (1008, 672)])
+    with_edges, exact = pred.iloc[0], pred.iloc[1]
+    rows = tiles[tiles["file"] == with_edges["file"]]
+    w = np.array([1.0] * 6 + [92 / 336] * 2 + [128 / 336] * 3 + [92 * 128 / 336 ** 2])
+    assert rows["weight"].to_numpy() == pytest.approx(w)
+    logits = rows["logit"].to_numpy()
+    assert with_edges["score_weighted"] == pytest.approx(_sig((w * logits).sum() / w.sum()))
+    assert with_edges["score_avg_prob_weighted"] == pytest.approx((w * _sig(logits)).sum() / w.sum())
+    assert exact["score_weighted"] == exact["score_mean"]
+    assert (tiles[tiles["file"] == exact["file"]]["weight"] == 1.0).all()
