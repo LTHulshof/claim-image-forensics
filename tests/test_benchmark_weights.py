@@ -44,3 +44,5 @@ def test_benchmark_mean_score_equals_the_detector_score(weights_ready, tmp_path)
         assert float(row["score_mean"]) == float(row["score"]) == result.score, row["file"]
         assert float(row["score_max_all"]) == result.max_local_score
         assert float(row["score_max_regular"]) == result.max_regular_score
+        assert float(row["score_weighted"]) == result.weighted_score
+        assert float(row["score_avg_prob_weighted"]) == result.average_tile_probability

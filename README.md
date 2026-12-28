@@ -68,8 +68,9 @@ The sidebar holds:
 - **Permission status** for both gates.
 - **Save heatmaps to disk:** off by default. Photos themselves are never saved.
 
-CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype, dinolizer_regions, dinolizer_largest_region_pct, dinolizer_area_pct_090, dinolizer_top01pct_mean, probe_max_tile_score, probe_tiles, probe_tiles_over_05, probe_unanalysed_pct, probe_edge_tiles, probe_tiles_over_05_edge, probe_coverage_pct`.
+CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, dinolizer_max, dinolizer_mean, dinolizer_area_pct, dinolizer_time_s, device, error, probe_peak_mem_mb, dinolizer_peak_mem_mb, dtype, dinolizer_regions, dinolizer_largest_region_pct, dinolizer_area_pct_090, dinolizer_top01pct_mean, probe_max_tile_score, probe_tiles, probe_tiles_over_05, probe_unanalysed_pct, probe_edge_tiles, probe_tiles_over_05_edge, probe_coverage_pct, probe_weighted_score, probe_avg_tile_probability`.
 - `probe_max_tile_score` is the highest local AI probability over regular and edge tiles; `probe_tiles` and `probe_tiles_over_05` count regular tiles, the `_edge` columns edge tiles.
+- `probe_weighted_score` and `probe_avg_tile_probability` are the pixel-weighted score and average tile probability (see the PROBE metrics below).
 - `dinolizer_max` is the highest local AI probability.
 - `dinolizer_mean` is kept for completeness; it is not a detection score.
 - All `*_pct` columns are percentages of the image's pixels.
@@ -90,6 +91,10 @@ PROBE cuts the photo into **non-overlapping 336 × 336 px tiles**, scores each t
 | Tiles > 0.5 | Tiles above 0.5 out of all tiles; the help text splits regular and edge. |
 | Coverage | Share of the photo inside at least one tile: 100% (`probe_coverage_pct`). |
 | Outside upstream score | Share of the photo outside every regular tile, so ignored by `P(AI-generated)` but analysed by edge tiles (`probe_unanalysed_pct`). |
+| Pixel-weighted score (whole image) | The upstream score extended to every pixel: sigmoid of the mean logit over all tiles, with each tile weighted by the share of its pixels no earlier tile covers (`probe_weighted_score`). Without edge tiles it equals `P(AI-generated)`. Tracked for research; the label uses `P(AI-generated)`. |
+| Average tile probability (pixel-weighted, incl. edge tiles) | Mean of the tile probabilities with the same weights (`probe_avg_tile_probability`). Information only, not a detection score. |
+
+**Tile weights:** a regular tile weighs 1; a right edge tile r/336, a bottom edge tile b/336 and the corner tile r·b/336², with r and b the widths of the right and bottom strips that only edge tiles see. The weights add up to the image area / 336², so every pixel counts once, although edge tiles overlap their regular neighbours. The *All tiles* table shows each tile's weight.
 
 Tile scores are **not validated** as a localisation signal. In our measurements, genuine photos also had tiles above 0.5, and thin AI strips and small AI blocks were not picked up, inside regular or edge tiles (see `docs/upstream-changes.md`). Treat a high tile as a reason to look closer, never as proof.
 
@@ -229,10 +234,14 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
 
 - **Datasets:** `--core`, `--reddit`, `--cf`; without any of them, all three run. `--limit N --seed S` takes a reproducible sample of N images per benchmark with the same real/AI ratio.
 - **Models:** `--models probe,dinolizer` (default both). PROBE runs over all selected images first, then DinoLizer.
-  - PROBE gets three image scores from the same tiles, each with its own full set of metrics:
+  - PROBE gets five image scores from the same tiles, each with its own full set of metrics:
     - `mean`: the upstream `P(AI-generated)`, the sigmoid of the mean regular-tile logit. This is also the `score` / `prediction` column.
     - `max_regular`: the highest probability of a regular 336 px tile (the upstream grid).
     - `max_all`: the highest probability over the regular and the edge tiles, as the app's "Highest local AI probability". Edge tiles cover the right and bottom strips the regular grid drops; they never count in the mean.
+    - `weighted`: the pixel-weighted score over all tiles, as the app's "Pixel-weighted score (whole image)".
+    - `avg_prob_weighted`: the pixel-weighted average tile probability.
+
+    `weighted` and `avg_prob_weighted` are our construction; PROBE was trained and evaluated with `mean`.
   - The DinoLizer score (`max`) is its highest local AI probability, a proxy, because DinoLizer is a localisation model.
 - **Other options:** `--threshold` (default 0.5, upstream's), `--device`, `--dtype` and the batch sizes, as in the app.
 - **Duration:** time grows with image size, because both models analyse the full resolution. A small measurement on a MacBook Air (MPS, 5 images per benchmark) gave a median of 1.4 s per image for PROBE (mean 2.3 s) and 4.9 s for DinoLizer (mean 12 s, up to 85 s for a high-resolution photo). With edge tiles, a run of 501 images (167 per benchmark) took 5.0 s per image for PROBE on average (3.3 s on Core and CF, 8.5 s on Reddit), 43 minutes in total. That extrapolates to roughly 1 day for PROBE and 2 days for DinoLizer on all 17,257 images. `--dry-run` times up to 10 images per benchmark and estimates each benchmark separately. Use `--limit` for quick runs, and `--resume` after an interruption: images already scored are skipped, and changed parameters are refused.
@@ -244,8 +253,8 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
     - dataset repos, revisions, parquet files, and counts per label and image format;
     - environment, git commit and timing.
   - `metrics.csv`: the same metrics as a flat table, one row per model, score (`aggregation`) and benchmark.
-  - `predictions.csv`: one row per image and model: score, prediction, error and time. PROBE rows also have the tile counts (`n_tiles_regular`, `n_tiles_edge`), `coverage_pct` (share of pixels inside a tile) and `score_` / `prediction_` columns for `mean`, `max_regular` and `max_all`.
-  - `tiles.csv` (PROBE): one row per tile: file, label, generator, tile index, kind (`regular`, `right`, `bottom`, `corner`), pixel box, logit and probability. Regular tiles come first in upstream order, then the edge tiles. Boxes are in the pixels PROBE tiles; for an image smaller than a tile (`padded` = 1) that is the repeated image. It grows with image size: a 130 MP photo alone gives about 1,100 rows.
+  - `predictions.csv`: one row per image and model: score, prediction, error and time. PROBE rows also have the tile counts (`n_tiles_regular`, `n_tiles_edge`), `coverage_pct` (share of pixels inside a tile) and `score_` / `prediction_` columns for each of the five scores.
+  - `tiles.csv` (PROBE): one row per tile: file, label, generator, tile index, kind (`regular`, `right`, `bottom`, `corner`), pixel box, logit, probability and weight. Regular tiles come first in upstream order, then the edge tiles. Boxes are in the pixels PROBE tiles; for an image smaller than a tile (`padded` = 1) that is the repeated image. It grows with image size: a 130 MP photo alone gives about 1,100 rows.
 
   Runs written before the tile scores (no `tiles.csv`, no `score_` columns) cannot be resumed; start a new `--out`.
 - **Metrics:**
