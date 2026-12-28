@@ -75,6 +75,22 @@ CSV columns: `filename, width, height, probe_score, probe_label, probe_time_s, d
 - `dinolizer_mean` is kept for completeness; it is not a detection score.
 - All `*_pct` columns are percentages of the image's pixels.
 
+## Notebook
+
+`notebooks/runtool.ipynb` runs every part of the repository on its own, next to the app: setup, a single image with PROBE and/or DinoLizer, a folder of images, a labelled dataset and the benchmarks.
+
+- **Open it** in VS Code (with the Jupyter extension) and pick the kernel `.venv`. `install.sh` installs the kernel package (`ipykernel`).
+- **Parameters:** all of them are in the second cell: source, models, device, dtype, batch sizes, the single-image path and overlay settings, the folder and dataset paths, the benchmark selection (`BENCHMARKS`, `LIMIT`, `SEED`, `THRESHOLD`) and the output folders. Change a value, run that cell, then re-run the section that uses it; there is no need to restart the kernel.
+- **Sections:**
+  - *Setup* goes offline, checks the gates for `SOURCE` and loads the chosen models once.
+  - *Single image* shows PROBE's metrics, tile overlay and tile table, and DinoLizer's metrics, overlay and region table, each in its own cell. The numbers are the app's.
+  - *Folder* runs every JPEG/PNG in a folder through the batch code and saves `folder.csv`; one row can be opened in the single-image cells.
+  - *Labelled dataset* runs `original/ synthetic/ edited/ benign/` as `python -m evaluation.run`.
+  - *Benchmarks* has a dry run (time estimate, nothing written) and a run (resumes when the output folder has predictions).
+  - *Free memory* unloads the models.
+- **Clean:** cells only call `forensics/notebook.py`, whose helpers call the existing code; nothing is computed in the notebook itself.
+- **Before committing, clear all outputs:** they can contain images, and customer photos must never end up in git. A test refuses a notebook with outputs.
+
 ## Reading the PROBE output
 
 PROBE cuts the photo into **non-overlapping 336 × 336 px tiles**, scores each tile, and reports `P(AI-generated)` = sigmoid of the **mean** tile score. That upstream score stays the headline and the `probe_score` column.
@@ -298,7 +314,8 @@ The upstream code is not copied or modified. The adapters in `forensics/` import
 ```
 app.py                     Streamlit entry point
 install.sh / run.sh        one-time install / offline start
-forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
+forensics/                 adapters, gates, runtime, batch, overlay, UI, notebook helpers, smoke benchmark
+notebooks/runtool.ipynb    notebook run tool (committed without outputs)
 evaluation/                dataset scan, metrics, CLI
 scripts/                   setup_models.py, fetch_validation_images.py, record_*_baseline.py,
                            measure_probe_tiles.py
