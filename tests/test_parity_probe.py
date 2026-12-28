@@ -65,7 +65,7 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, rec
          str(MODELS_DIR / probe.CHECKPOINT), str(MODELS_DIR / probe.BACKBONE_DIR)],
         capture_output=True, text=True, cwd=REPO,
         env={"PYTHONPATH": str(REPO), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PATH": "/usr/bin:/bin",
-             "NO_ALBUMENTATIONS_UPDATE": "1", **_thread_env()},
+             "NO_ALBUMENTATIONS_UPDATE": "1", "CUDA_VISIBLE_DEVICES": "", **_thread_env()},
     )
     assert out.returncode == 0, out.stderr[-2000:]
     upstream_scores = json.loads(out.stdout.split("JSON", 1)[1])

@@ -71,7 +71,7 @@ def test_binary_mask_matches_upstream_on_cpu(weights_ready, no_network, examples
     out = subprocess.run([sys.executable, "-c", SHIM, str(work / "image_examples"), str(ckpt_path)],
                          cwd=work, capture_output=True, text=True,
                          env={"HF_HUB_OFFLINE": "1", "NO_ALBUMENTATIONS_UPDATE": "1", "PATH": "/usr/bin:/bin",
-                              "PYTHONPATH": str(work), **_thread_env()})
+                              "PYTHONPATH": str(work), "CUDA_VISIBLE_DEVICES": "", **_thread_env()})
     assert out.returncode == 0, out.stderr[-2000:]
     detector = dl.DinolizerDetector(device="cpu")
     per_image = {}
