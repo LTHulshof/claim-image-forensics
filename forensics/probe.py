@@ -198,7 +198,8 @@ class ProbeDetector:
         state = checkpoints.safe_torch_load(self.models_dir / CHECKPOINT, self.models_dir)
         model.load_state_dict(state["model_state_dict"], strict=True)
         self.checksums = {rel: manifest[rel]["sha256"] for rel in (CHECKPOINT, f"{BACKBONE_DIR}/model.safetensors")}
-        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir)
+        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir,
+                                           self.device)
         self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
 
     @torch.no_grad()

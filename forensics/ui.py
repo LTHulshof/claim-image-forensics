@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -17,9 +18,39 @@ Factory = Callable[[str, Settings], Loaded]
 CHOICES = {"PROBE-DINOv2": ("probe",), "DinoLizer": ("dinolizer",), "Both (sequential)": MODEL_KEYS}
 
 
-@st.cache_resource(show_spinner="Loading model…")
-def _load(factory_id: str, key: str, settings: Settings, _factory: Factory) -> Loaded:
-    return _factory(key, settings)
+class ModelCache:
+    """At most one loaded model per (factory, model key), shared by all sessions.
+
+    A model loaded with other settings is dropped and its memory freed before
+    the new one loads, so a settings change never holds two copies. That
+    matters on a GPU with little memory: st.cache_resource kept every settings
+    combination loaded.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._slots: dict[tuple[str, str], tuple[Settings, Loaded]] = {}
+
+    def __call__(self, factory_id: str, key: str, settings: Settings, factory: Factory) -> Loaded:
+        with self._lock:
+            slot = self._slots.get((factory_id, key))
+            if slot is not None and slot[0] == settings:
+                return slot[1]
+            if slot is not None:
+                del self._slots[(factory_id, key)], slot
+                runtime.free_memory()
+            with st.spinner("Loading model…"):
+                loaded = factory(key, settings)
+            self._slots[(factory_id, key)] = (dataclasses.replace(settings), loaded)
+            return loaded
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots.clear()
+        runtime.free_memory()
+
+
+_load = ModelCache()
 
 
 def _detector(factory: Factory, key: str, settings: Settings):
@@ -31,14 +62,12 @@ SOURCES = {"Test images (public)": "public", "Customer photos": "customer"}
 
 
 def sidebar() -> tuple[Settings, Path | None, str]:
-    import torch
-
     sb = st.sidebar
     sb.header("Settings")
-    devices = ["mps", "cpu"] if torch.backends.mps.is_available() else ["cpu"]
+    devices = runtime.available_devices()
     default = runtime.select_device()
     device = sb.selectbox("Device", devices, index=devices.index(default) if default in devices else 0,
-                          help="MPS = Apple GPU; CPU is the fallback.")
+                          help="MPS = Apple GPU, CUDA = NVIDIA GPU; CPU is the fallback.")
     dtype = sb.selectbox("Precision", ["fp32", "fp16"],
                          help="FP16 is used only after a passed FP16 validation; otherwise FP32.")
     image_bs = sb.number_input("Image batch size", min_value=1, max_value=64, value=4)

@@ -38,20 +38,78 @@ def go_offline() -> None:
             log.warning("%s was imported before go_offline(); offline mode set anyway", module)
 
 
-def select_device(preferred: str | None = None) -> str:
-    """Return 'mps' when available, else 'cpu'. FORENSICS_DEVICE or preferred overrides."""
+DEVICES = ("mps", "cuda", "cpu")
+_warned_unsupported_gpus: set[str] = set()
+
+
+def cuda_usable() -> bool:
+    """True when CUDA is available and this torch build has kernels for the GPU.
+
+    torch.cuda.is_available() is also True for a GPU the build no longer supports
+    (for example a Pascal card with a CUDA 13 build); every kernel then fails.
+    Kernels compiled for sm_XY run on any GPU with the same major version and a
+    minor version >= Y; PTX (compute_XY) runs on any GPU >= X.Y.
+    """
     import torch
 
+    if not torch.cuda.is_available():
+        return False
+    capability = torch.cuda.get_device_capability(0)
+    for arch in torch.cuda.get_arch_list():
+        kind, _, number = arch.partition("_")
+        if not number.isdigit() or len(number) < 2:
+            continue
+        built = (int(number[:-1]), int(number[-1]))
+        if kind == "sm" and built[0] == capability[0] and built[1] <= capability[1]:
+            return True
+        if kind == "compute" and built <= capability:
+            return True
+    name = torch.cuda.get_device_name(0)
+    if name not in _warned_unsupported_gpus:
+        _warned_unsupported_gpus.add(name)
+        log.warning("CUDA GPU %s (compute capability %d.%d) is not supported by this torch build (%s); "
+                    "see README, Install on Linux / WSL with an NVIDIA GPU", name, *capability,
+                    " ".join(torch.cuda.get_arch_list()))
+    return False
+
+
+def available_devices() -> list[str]:
+    """Usable devices, fastest first: MPS (Apple GPU), CUDA (NVIDIA GPU), then CPU."""
+    import torch
+
+    devices = ["mps"] if torch.backends.mps.is_available() else []
+    if cuda_usable():
+        devices.append("cuda")
+    return devices + ["cpu"]
+
+
+def select_device(preferred: str | None = None) -> str:
+    """Return the first available of MPS, CUDA, CPU. FORENSICS_DEVICE or preferred overrides."""
     preferred = (preferred or os.environ.get("FORENSICS_DEVICE") or "auto").lower()
-    if preferred not in ("auto", "mps", "cpu"):
-        raise ValueError(f"unknown device '{preferred}'; use auto, mps or cpu")
-    mps_ok = torch.backends.mps.is_available()
+    if preferred not in ("auto", *DEVICES):
+        raise ValueError(f"unknown device '{preferred}'; use auto, mps, cuda or cpu")
     if preferred == "cpu":
         return "cpu"
-    if preferred == "mps" and not mps_ok:
-        log.warning("MPS requested but not available; falling back to CPU")
+    available = available_devices()
+    if preferred == "auto":
+        return available[0]
+    if preferred not in available:
+        log.warning("%s requested but not available; falling back to CPU", preferred.upper())
         return "cpu"
-    return "mps" if mps_ok else "cpu"
+    return preferred
+
+
+def free_memory() -> None:
+    """Return memory of dropped models to the system, so a reload does not hold two copies."""
+    import gc
+
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 @dataclass(frozen=True)
@@ -66,8 +124,13 @@ class DtypeDecision:
         return torch.float16 if self.name == "fp16" else torch.float32
 
 
-def fp16_validation_ok(model_key: str, checksums: dict[str, str], models_dir: Path = MODELS_DIR) -> tuple[bool, str]:
-    """FP16 is allowed only if a passed validation exists for these exact checkpoints."""
+def fp16_validation_ok(model_key: str, checksums: dict[str, str], models_dir: Path = MODELS_DIR,
+                       device: str | None = None) -> tuple[bool, str]:
+    """FP16 is allowed only if a passed validation exists for these exact checkpoints.
+
+    With device given, the validation must also have run on that device: FP16
+    numerics differ between MPS, CUDA and CPU kernels.
+    """
     path = models_dir / FP16_VALIDATION_FILE
     if not path.exists():
         return False, "no FP16 validation has been run"
@@ -80,16 +143,18 @@ def fp16_validation_ok(model_key: str, checksums: dict[str, str], models_dir: Pa
         return False, "FP16 validation was run on different checkpoints"
     if report.get("n_images", 0) < 8:
         return False, "FP16 validation used fewer than 8 reference images"
+    if device is not None and report.get("device") != device:
+        return False, f"FP16 was validated on {report.get('device', 'an unknown device')}, not on {device}"
     return True, f"FP16 validated on {report['n_images']} images ({report.get('date', '?')})"
 
 
 def resolve_dtype(requested: str, model_key: str, checksums: dict[str, str],
-                  models_dir: Path = MODELS_DIR) -> DtypeDecision:
+                  models_dir: Path = MODELS_DIR, device: str | None = None) -> DtypeDecision:
     if requested == "fp32":
         return DtypeDecision("fp32", "default")
     if requested != "fp16":
         raise ValueError("dtype must be fp32 or fp16")
-    ok, why = fp16_validation_ok(model_key, checksums, models_dir)
+    ok, why = fp16_validation_ok(model_key, checksums, models_dir, device)
     return DtypeDecision("fp16", why) if ok else DtypeDecision("fp32", f"FP16 refused: {why}")
 
 
@@ -102,15 +167,19 @@ class MemoryProbe:
     """Peak memory during a block.
 
     MPS: the maximum of torch.mps.driver_allocated_memory(), sampled every
-    interval seconds. CPU: growth of the process peak RSS during the block
-    (0 if the block stayed below an earlier peak).
+    interval seconds. CUDA: torch.cuda.max_memory_reserved() over the block,
+    the memory PyTorch holds on the GPU (tensors plus its cache, without the
+    CUDA context of a few hundred MB). CPU: growth of the process peak RSS
+    during the block (0 if the block stayed below an earlier peak).
     """
+
+    SOURCES = {"mps": "mps_driver", "cuda": "cuda_reserved"}
 
     def __init__(self, device: str, interval: float = 0.05):
         self.device = device
         self.interval = interval
         self.peak_mb = 0.0
-        self.source = "mps_driver" if device == "mps" else "process_rss_delta"
+        self.source = self.SOURCES.get(device, "process_rss_delta")
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._rss_before = 0.0
@@ -128,6 +197,11 @@ class MemoryProbe:
         if self.device == "mps":
             self._thread = threading.Thread(target=self._sample_mps, daemon=True)
             self._thread.start()
+        elif self.device == "cuda":
+            import torch
+
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
         else:
             self._rss_before = _rss_peak_mb()
         return self
@@ -136,6 +210,11 @@ class MemoryProbe:
         if self._thread is not None:
             self._stop.set()
             self._thread.join()
+        elif self.device == "cuda":
+            import torch
+
+            torch.cuda.synchronize()
+            self.peak_mb = torch.cuda.max_memory_reserved() / (1024 * 1024)
         else:
             self.peak_mb = max(0.0, _rss_peak_mb() - self._rss_before)
 
@@ -155,3 +234,5 @@ def sync(device: str) -> None:
 
     if device == "mps":
         torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()

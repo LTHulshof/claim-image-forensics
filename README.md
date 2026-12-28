@@ -7,27 +7,105 @@ A small local web app that tests whether two research models can spot manipulate
 
 The question is whether these models detect (a) fully AI-generated damage photos and (b) genuine photos with damage added or exaggerated by AI.
 
-Everything runs on this machine: native Python on macOS with Apple-GPU (MPS) acceleration and a CPU fallback. The app never calls an external inference service, never stores uploaded photos, and sends no telemetry.
+Everything runs on this machine: native Python on macOS with Apple-GPU (MPS) acceleration, on Linux / WSL with an NVIDIA GPU (CUDA), or on the CPU as a fallback. The app never calls an external inference service, never stores uploaded photos, and sends no telemetry.
 
 > **Licensing.** Neither upstream repository has a licence, and part of the DinoLizer code is under a nonprofit-only licence ([details](docs/upstream-changes.md#licensing-status)). The models can be run on public test images. Running them on customer photographs is blocked until usage permission and customer-data permission are both confirmed (see [Permissions](#permissions)). If a model's weights are missing, the app shows it as *unavailable*; it never shows simulated scores.
 
 ## Requirements
 
-- macOS on Apple Silicon (tested on an M-series MacBook Air with 24 GB of memory)
-- Python 3.11: `brew install python@3.11`
-- About 4 GB of disk space for the weights
+- macOS on Apple Silicon (tested on an M-series MacBook Air with 24 GB of memory), or Linux / WSL2 on x86_64, with or without an NVIDIA GPU (unit tests and GPU memory use checked on a GeForce GTX 1050 with 2 GB under WSL2)
+- Python 3.11: `brew install python@3.11`, or let [uv](https://docs.astral.sh/uv/) provide it (see [Install with uv](#install-with-uv-any-os))
+- About 4 GB of disk space for the weights, plus several GB for PyTorch's CUDA libraries on Linux with a GPU
 
 ## Install (one-time, needs internet)
 
+All routes create `.venv` with exact pinned versions, so `./run.sh` and every `.venv/bin/python` command below work the same afterwards.
+
+| Platform | PyTorch build | Requirements file | Install with |
+|---|---|---|---|
+| macOS | PyPI (MPS + CPU) | `requirements.txt` | `./install.sh` or uv |
+| Linux / WSL with an NVIDIA GPU | CUDA 12.6 | `requirements-linux-cuda.txt` | `./install.sh` (picks it automatically) or uv |
+| Linux / WSL without a GPU | CPU only | `requirements.txt` | `./install.sh` (picks it automatically) or uv |
+
+### Install with install.sh
+
 ```bash
-./install.sh
+./install.sh                       # macOS, or Linux / WSL (GPU detected with nvidia-smi)
+TORCH_VARIANT=cpu ./install.sh     # Linux / WSL: force the CPU-only build
 ```
 
 This script:
-- creates `.venv` with Python 3.11;
-- installs the exact pinned versions from `requirements.txt`;
+- creates `.venv` with Python 3.11 (`PYTHON=/path/to/python3.11` to choose another interpreter);
+- installs the exact pinned versions: `requirements.txt` on macOS; on Linux the CUDA set or the CPU-only build, see [Linux / WSL: which PyTorch build](#linux--wsl-which-pytorch-build);
 - clones both upstream repositories at fixed commits into `third_party/`, which is not committed;
 - downloads the weights into `models/` (not committed) over HTTPS, checking their hashes.
+
+On Ubuntu, Python 3.11 is in the deadsnakes PPA; without it, [install with uv](#install-with-uv-any-os).
+
+### Linux / WSL: which PyTorch build
+
+On Linux x86_64, `pip install -r requirements.txt` would install the PyPI wheel of `torch==2.15.0`. That is a **CUDA 13** build with about 16 extra NVIDIA packages (`nvidia-cublas`, `nvidia-cudnn-cu13`, `triton`, …). CUDA 13 has no kernels for GPUs below compute capability 7.5 (GTX 10-series, GTX 900-series, Titan V and older), so on those cards it fails on the first model call. Neither route uses that wheel:
+
+- **NVIDIA GPU:** `requirements-linux-cuda.txt` pins `torch==2.14.1+cu126` and `torchvision==0.29.1+cu126` from the [PyTorch CUDA 12.6 index](https://download.pytorch.org/whl/cu126), which still supports compute capability 5.0 and up. All other pins equal `requirements.txt` (a unit test checks this). torch 2.14.1 is outside the approved package set, which pins 2.15.0; see [docs/upstream-changes.md](docs/upstream-changes.md#compatibility-issues-found).
+- **No GPU:** the CPU-only build of the pinned `torch==2.15.0`, without any NVIDIA packages.
+
+The same, by hand:
+
+```bash
+python3.11 -m venv .venv && .venv/bin/python -m pip install --upgrade pip
+
+# NVIDIA GPU
+.venv/bin/python -m pip install -r requirements-linux-cuda.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu126
+
+# or CPU only: CPU torch first; requirements.txt then sees its pin as satisfied
+.venv/bin/python -m pip install torch==2.15.0 torchvision==0.29.2 \
+    --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/python -m pip install -r requirements.txt
+
+.venv/bin/python -m pip check
+.venv/bin/python scripts/setup_models.py
+```
+
+Check which build is installed and whether the app sees the GPU:
+
+```bash
+.venv/bin/python -c "from forensics import runtime; import torch; print(torch.__version__, runtime.available_devices())"
+# GPU:  2.14.1+cu126 ['cuda', 'cpu']        CPU only:  2.15.0+cpu ['cpu']
+```
+
+If a GPU is present but the build has no kernels for it, the app logs a warning and uses the CPU.
+
+**WSL:** install the NVIDIA driver on Windows only, never inside WSL. `nvidia-smi` in WSL should then list the GPU. The WSL2 kernel shares the Windows host's memory, so if the CPU route runs out of memory on large photos, raise the WSL memory limit in `%UserProfile%\.wslconfig`.
+
+**GPUs with little memory (2–4 GB):**
+- PROBE's backbone alone takes about 1.2 GB on the GPU. With both models loaded (*Both (sequential)*), a 2 GB card is full. If a run fails with *CUDA out of memory*, run one model at a time.
+- On a GTX 1050, a PROBE patch batch size of 1 was faster than 8 (0.40 vs 0.58 s per tile) and uses less memory. Set it in the sidebar or with `--probe-patch-batch-size 1`.
+- Changing a setting in the sidebar unloads the old model before loading the new one, so a settings change never needs memory for two copies.
+- Leave precision at FP32: GTX 10-series cards compute FP16 very slowly.
+
+### Install with uv (any OS)
+
+[uv](https://docs.astral.sh/uv/getting-started/installation/) downloads its own Python 3.11, so it needs no Homebrew or deadsnakes. Its `--torch-backend` option picks the PyTorch build.
+
+```bash
+uv venv --python 3.11 .venv
+
+# macOS, or Linux / WSL without a GPU
+uv pip install --python .venv/bin/python -r requirements.txt --torch-backend cpu
+# or Linux / WSL with an NVIDIA GPU
+uv pip install --python .venv/bin/python -r requirements-linux-cuda.txt --torch-backend cu126
+
+uv pip check --python .venv/bin/python
+.venv/bin/python scripts/setup_models.py
+```
+
+- **Warning about `requires-python`:** `uv venv` warns that Python 3.11 doesn't match `requires-python = ">=3.12"` in `pyproject.toml`. That's expected: the pinned sets target Python 3.11. Ignore the warning.
+- **Use `uv pip` only, never `uv sync`, `uv run` or `uv add`.** `pyproject.toml` declares no dependencies and asks for Python ≥ 3.12, so `uv sync` / `uv run` would remove the packages from `.venv` or rebuild it with Python 3.12. The requirements files stay the single source of the pinned versions.
+- **On macOS** `--torch-backend cpu` is harmless: the macOS wheel from PyPI is the CPU/MPS build anyway, and MPS stays available.
+- **Switching builds:** installing one set over the other leaves the first build's NVIDIA packages behind. Start from a fresh `.venv` (`rm -rf .venv`) instead.
+
+### Model files
 
 ```bash
 .venv/bin/python scripts/setup_models.py            # download + verify (also run by install.sh)
@@ -61,7 +139,7 @@ Then open http://localhost:8501. The app listens on 127.0.0.1 only. `run.sh` nev
 - **Dataset:** evaluate a local folder (see below), with summary tables and CSV export.
 
 The sidebar holds:
-- **Device:** MPS or CPU.
+- **Device:** the devices available here, fastest first: MPS (Apple GPU), CUDA (NVIDIA GPU), CPU.
 - **Precision:** FP32 by default. FP16 is used only after a passed FP16 validation.
 - **Three independent batch sizes:** images per chunk, PROBE patches per forward pass, and DinoLizer windows per forward pass.
 - **Data source:** test images (public) or customer photos. Customer photos need both permissions.
@@ -189,7 +267,7 @@ A gate is open only with `confirmed = true` and a date. The data-source choice a
 .venv/bin/python -m forensics.smoke --images ~/claim-forensics-data/public/fake --validate-fp16
 ```
 
-The benchmark prints load time and memory, per-image time, peak memory, and the MPS-vs-CPU difference. FP16 validation compares FP16 with FP32 on at least 8 images. FP16 can be selected only if the validation passed for the exact checkpoints.
+The benchmark prints load time and memory, per-image time, peak memory, and the GPU-vs-CPU difference (MPS or CUDA). `--device both` runs every available device; `--device cuda` or `mps` runs one. Peak memory is the MPS driver allocation on MPS, PyTorch's reserved GPU memory on CUDA (without the CUDA context of a few hundred MB), and process RSS growth on CPU. FP16 validation compares FP16 with FP32 on at least 8 images on the first available device. FP16 can be selected only if the validation passed for the exact checkpoints **on the same device**: a pass on MPS does not enable FP16 on CUDA.
 
 ## Validation images
 
@@ -279,7 +357,7 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
 .venv/bin/python -m pytest -m weights   # needs the downloaded weights
 ```
 
-The `weights` suite checks the adapters against the unmodified upstream code: PROBE scores within 1e-3, and DinoLizer binary masks with IoU ≥ 0.99. It also checks MPS against CPU. All of it runs with outbound network connections blocked.
+The `weights` suite checks the adapters against the unmodified upstream code: PROBE scores within 1e-3, and DinoLizer binary masks with IoU ≥ 0.99. It also checks each available GPU (MPS, CUDA) against CPU. All of it runs with outbound network connections blocked.
 
 Before changing DinoLizer post-processing, record its probability maps as a baseline, then check that they stay bit-identical. Use the same thread count both times:
 
@@ -298,6 +376,7 @@ The upstream code is not copied or modified. The adapters in `forensics/` import
 ```
 app.py                     Streamlit entry point
 install.sh / run.sh        one-time install / offline start
+requirements*.txt          pinned packages: macOS and CPU; Linux / WSL with CUDA 12.6
 forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
 evaluation/                dataset scan, metrics, CLI
 scripts/                   setup_models.py, fetch_validation_images.py, record_*_baseline.py,

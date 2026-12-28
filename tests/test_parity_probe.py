@@ -6,10 +6,9 @@ from pathlib import Path
 import sys
 
 import pytest
-import torch
 
 from conftest import REPO, reference_dir
-from forensics import MODELS_DIR, images, probe
+from forensics import MODELS_DIR, images, probe, runtime
 
 pytestmark = pytest.mark.weights
 
@@ -82,13 +81,18 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, rec
         assert ours[path] == pytest.approx(score, abs=1e-3), path
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
-def test_mps_matches_cpu(weights_ready, no_network, folders, record):
+GPUS = [pytest.param(gpu, marks=pytest.mark.skipif(gpu not in runtime.available_devices(),
+                                                 reason=f"{gpu.upper()} not available"))
+        for gpu in ("mps", "cuda")]
+
+
+@pytest.mark.parametrize("gpu", GPUS)
+def test_gpu_matches_cpu(gpu, weights_ready, no_network, folders, record):
     paths = [p for folder in folders for p in sorted(folder.iterdir())
              if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
-    cpu, mps = _adapter_scores("cpu", paths), _adapter_scores("mps", paths)
-    diffs = {Path(p).name: abs(mps[p] - cpu[p]) for p in cpu}
-    record("probe_mps_vs_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
+    cpu, gpu_scores = _adapter_scores("cpu", paths), _adapter_scores(gpu, paths)
+    diffs = {Path(p).name: abs(gpu_scores[p] - cpu[p]) for p in cpu}
+    record(f"probe_{gpu}_vs_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
                                 "mean_abs_score_diff": sum(diffs.values()) / len(diffs)})
     for path in cpu:
-        assert mps[path] == pytest.approx(cpu[path], abs=0.01), path
+        assert gpu_scores[path] == pytest.approx(cpu[path], abs=0.01), path

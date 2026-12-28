@@ -167,7 +167,8 @@ class DinolizerDetector:
         self.transform = Compose(get_list_norm(norm_type))
         manifest = checkpoints.load_manifest(self.models_dir)
         self.checksums = {CHECKPOINT: manifest[CHECKPOINT]["sha256"]}
-        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir)
+        self.dtype = runtime.resolve_dtype(requested_dtype, self.key, self.checksums, self.models_dir,
+                                           self.device)
         self.model = model.to(self.device, dtype=self.dtype.torch_dtype).eval()
 
     @torch.no_grad()

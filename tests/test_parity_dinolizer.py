@@ -6,10 +6,9 @@ import sys
 
 import numpy as np
 import pytest
-import torch
 from PIL import Image
 
-from forensics import MODELS_DIR, images, upstream
+from forensics import MODELS_DIR, images, runtime, upstream
 from forensics import dinolizer as dl
 
 pytestmark = pytest.mark.weights
@@ -101,18 +100,23 @@ def test_binary_mask_matches_upstream_on_cpu(weights_ready, no_network, examples
         assert m["heatmap_mean_abs_diff"] <= 1e-3, f"{name}: {m}"
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
-def test_mps_matches_cpu(weights_ready, no_network, examples, record):
-    cpu_det, mps_det = dl.DinolizerDetector(device="cpu"), dl.DinolizerDetector(device="mps")
+GPUS = [pytest.param(gpu, marks=pytest.mark.skipif(gpu not in runtime.available_devices(),
+                                                 reason=f"{gpu.upper()} not available"))
+        for gpu in ("mps", "cuda")]
+
+
+@pytest.mark.parametrize("gpu", GPUS)
+def test_gpu_matches_cpu(gpu, weights_ready, no_network, examples, record):
+    cpu_det, gpu_det = dl.DinolizerDetector(device="cpu"), dl.DinolizerDetector(device=gpu)
     per_image = {}
     for path in examples:
         image = images.load_image(path.read_bytes())
-        cpu, mps = cpu_det.predict_processed(image)[0], mps_det.predict_processed(image)[0]
-        per_image[path.name] = {"heatmap_mean_abs_diff": float(np.abs(cpu - mps).mean()),
-                                "heatmap_max_abs_diff": float(np.abs(cpu - mps).max()),
-                                "mask_iou": _iou(cpu > 0.5, mps > 0.5),
-                                "mask_agreement": float(((cpu > 0.5) == (mps > 0.5)).mean())}
-    record("dinolizer_mps_vs_cpu", {
+        cpu, acc = cpu_det.predict_processed(image)[0], gpu_det.predict_processed(image)[0]
+        per_image[path.name] = {"heatmap_mean_abs_diff": float(np.abs(cpu - acc).mean()),
+                                "heatmap_max_abs_diff": float(np.abs(cpu - acc).max()),
+                                "mask_iou": _iou(cpu > 0.5, acc > 0.5),
+                                "mask_agreement": float(((cpu > 0.5) == (acc > 0.5)).mean())}
+    record(f"dinolizer_{gpu}_vs_cpu", {
         "n_images": len(per_image),
         "max_heatmap_mean_abs_diff": max(v["heatmap_mean_abs_diff"] for v in per_image.values()),
         "max_heatmap_max_abs_diff": max(v["heatmap_max_abs_diff"] for v in per_image.values()),

@@ -1,10 +1,11 @@
 """Smoke benchmark and FP16 validation.
 
-    python -m forensics.smoke --images <dir> [--device mps|cpu|both] [--models probe,dinolizer]
-    python -m forensics.smoke --images <dir> --validate-fp16      # >= 8 reference images, MPS
+    python -m forensics.smoke --images <dir> [--device mps|cuda|cpu|both] [--models probe,dinolizer]
+    python -m forensics.smoke --images <dir> --validate-fp16      # >= 8 reference images, on the GPU
 
 Prints device, dtype, load time/memory, per-image time and peak memory, and
-the MPS-vs-CPU difference. --validate-fp16 compares FP16 with FP32 per image
+the GPU-vs-CPU difference (MPS or CUDA). --device both runs every available
+GPU and the CPU. --validate-fp16 compares FP16 with FP32 per image
 and writes models/fp16_validation.json; FP16 can be enabled only if it passed.
 """
 from __future__ import annotations
@@ -114,7 +115,7 @@ def print_table(rows: list[dict]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--images", type=Path, required=True)
-    parser.add_argument("--device", choices=("mps", "cpu", "both"), default="both")
+    parser.add_argument("--device", choices=("mps", "cuda", "cpu", "both"), default="both")
     parser.add_argument("--models", default=",".join(MODEL_KEYS))
     parser.add_argument("--dtype", choices=("fp32", "fp16"), default="fp32")
     parser.add_argument("--probe-patch-batch-size", type=int, default=8)
@@ -128,8 +129,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"no JPEG/PNG images in {args.images}")
         return 1
     keys = [k.strip() for k in args.models.split(",") if k.strip()]
-    devices = ["mps", "cpu"] if args.device == "both" else [args.device]
-    devices = [d for d in devices if d == "cpu" or torch.backends.mps.is_available()]
+    available = runtime.available_devices()
+    devices = available if args.device == "both" else [d for d in [args.device] if d in available]
+    if not devices:
+        print(f"device {args.device} is not available here; available: {', '.join(available)}")
+        return 1
 
     def settings(device, dtype):
         return Settings(device=device, dtype=dtype, probe_patch_batch_size=args.probe_patch_batch_size,
@@ -144,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{key}: unavailable: {loaded.detector.unavailable_reason}")
                 return 1
             reports[key] = validate_fp16(key, loaded.detector, images)
+            del loaded
+            runtime.free_memory()
             print(f"{key}: FP16 {'PASSED' if reports[key]['passed'] else 'FAILED'} "
                   f"{ {k: v for k, v in reports[key].items() if k.startswith(('max_', 'min_', 'error'))} }")
         print(f"written: {write_validation(reports)}")
@@ -160,13 +166,16 @@ def main(argv: list[str] | None = None) -> int:
                   f"dtype {loaded.detector.dtype.name} ({loaded.detector.dtype.reason})")
             per_device[(key, device)] = run(loaded.detector, images)
             rows += benchmark_rows(key, loaded, per_device[(key, device)])
+            del loaded                      # free before the next model loads (small GPUs)
+            runtime.free_memory()
     print_table(rows)
     for key in keys:
-        if (key, "mps") in per_device and (key, "cpu") in per_device:
-            mps, cpu = per_device[(key, "mps")], per_device[(key, "cpu")]
-            print(f"\n{key}: MPS vs CPU")
-            for name in mps:
-                print(f"  {name}: {difference(cpu[name], mps[name])}")
+        for gpu in ("mps", "cuda"):
+            if (key, gpu) in per_device and (key, "cpu") in per_device:
+                accelerated, cpu = per_device[(key, gpu)], per_device[(key, "cpu")]
+                print(f"\n{key}: {gpu.upper()} vs CPU")
+                for name in accelerated:
+                    print(f"  {name}: {difference(cpu[name], accelerated[name])}")
     return 0 if rows else 1
 
 

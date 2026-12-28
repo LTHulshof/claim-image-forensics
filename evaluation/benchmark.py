@@ -462,7 +462,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help="results folder (default results/benchmark-<UTC>)")
     parser.add_argument("--resume", type=Path, metavar="DIR", help="continue an interrupted run in DIR")
     parser.add_argument("--dry-run", action="store_true", help="show the selection and an ETA, then stop")
-    parser.add_argument("--device", choices=("auto", "mps", "cpu"), default="auto")
+    parser.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default="auto")
     parser.add_argument("--dtype", choices=("fp32", "fp16"), default="fp32")
     parser.add_argument("--image-batch-size", type=int, default=4, help="images decoded at a time")
     parser.add_argument("--probe-patch-batch-size", type=int, default=8)
