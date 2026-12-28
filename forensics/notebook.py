@@ -132,3 +132,102 @@ def dinolizer_report(session: Session, image: Image.Image, kind: str = "heatmap"
     result = session.detector("dinolizer").predict(image)
     picture = overlay.overlay(image, result.heatmap, result.mask, kind, opacity)
     return dinolizer_metrics(result), picture, pd.DataFrame(regions.region_table(result.regions, order_by))
+
+
+# --- folder, labelled dataset and benchmarks -----------------------------------
+
+FOLDER_SUFFIXES = (".jpg", ".jpeg", ".png")
+
+
+def run_folder(session: Session, folder, out_dir, models=None) -> tuple[pd.DataFrame, list]:
+    """Every JPEG/PNG in `folder` (not recursive) through the app's batch code.
+
+    Returns (rows as a DataFrame with the batch CSV columns, the batch items for a detailed
+    look) and writes <out_dir>/folder.csv.
+    """
+    from forensics import batch
+
+    files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in FOLDER_SUFFIXES)
+    detectors = session.ensure(models or list(session.detectors))
+    items = batch.process([(p.name, p.read_bytes()) for p in files], detectors,
+                          session.settings.image_batch_size)
+    rows = [batch.row(item) for item in items]
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "folder.csv").write_bytes(batch.to_csv(rows))
+    session.log(f"{len(rows)} images -> {out / 'folder.csv'}")
+    return pd.DataFrame(rows, columns=batch.CSV_COLUMNS), items
+
+
+def run_dataset(session: Session, dataset, out_dir, models=None) -> tuple[pd.DataFrame, dict]:
+    """A labelled dataset folder (original/ synthetic/ edited/ benign/) as `python -m evaluation.run`.
+
+    Returns (per-image table, summary tables) and writes <out_dir>/dataset.csv and
+    dataset_summary.csv. The session's source decides the gates, as --source does.
+    """
+    from forensics import batch
+    from evaluation import metrics
+    from evaluation import run as evaluation_run
+    from evaluation.dataset import scan
+
+    found = scan(Path(dataset))
+    for note in [f"no {name}/ folder, skipped" for name in found.missing] + list(found.notes):
+        session.log(f"note: {note}")
+    detectors = session.ensure(models or list(session.detectors))
+    per_image = evaluation_run.evaluate(found, detectors, session.source, session.settings.image_batch_size)
+    tables = metrics.summarise(per_image)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "dataset.csv").write_bytes(batch.to_csv(per_image.to_dict("records")))
+    (out / "dataset_summary.csv").write_bytes(evaluation_run.summary_csv(tables))
+    session.log(f"{len(per_image)} images -> {out / 'dataset.csv'}, {out / 'dataset_summary.csv'}")
+    return per_image, tables
+
+
+def _benchmark_params(session: Session, root, benchmarks, models, limit, seed, threshold) -> dict:
+    from evaluation import benchmark as bm
+
+    argv = ["--root", str(root), "--models", ",".join(models), "--seed", str(seed),
+            "--threshold", str(threshold), "--dtype", session.settings.dtype,
+            "--image-batch-size", str(session.settings.image_batch_size),
+            "--probe-patch-batch-size", str(session.settings.probe_patch_batch_size),
+            "--dinolizer-window-batch-size", str(session.settings.dinolizer_window_batch_size),
+            *[f"--{b}" for b in benchmarks]]
+    if limit is not None:
+        argv += ["--limit", str(limit)]
+    return bm.params_from(bm.parse_args(argv), session.settings.device)
+
+
+def _benchmark_items(params: dict):
+    from evaluation import benchmark as bm
+
+    return bm.select(bm.read_labels(Path(params["root"])), params["benchmarks"], params["limit"], params["seed"])
+
+
+def benchmark_dry_run(session: Session, root=".", benchmarks=(), models=("probe", "dinolizer"), limit=None,
+                      seed: int = 0, threshold: float = 0.5) -> dict:
+    """Selection and estimated duration of a benchmark run; nothing is written."""
+    from evaluation import benchmark as bm
+
+    gates.require_for_source("public")
+    params = _benchmark_params(session, root, benchmarks, models, limit, seed, threshold)
+    session.ensure(params["models"])
+    return bm.dry_run(_benchmark_items(params), params, session.detector, log=session.log)
+
+
+def run_benchmark(session: Session, out_dir, root=".", benchmarks=(), models=("probe", "dinolizer"), limit=None,
+                  seed: int = 0, threshold: float = 0.5) -> pd.DataFrame:
+    """A benchmark run as `python -m evaluation.benchmark` into `out_dir`; resumes when it exists.
+
+    Returns the metrics table (one row per model, score and benchmark).
+    """
+    from evaluation import benchmark as bm
+
+    gates.require_for_source("public")
+    params = _benchmark_params(session, root, benchmarks, models, limit, seed, threshold)
+    session.ensure(params["models"])
+    out = Path(out_dir)
+    resume = (out / "predictions.csv").exists()
+    summary = bm.evaluate(_benchmark_items(params), params, session.detector, out, resume=resume, log=session.log)
+    session.log(bm.headline(summary))
+    return bm.metrics_table(summary)

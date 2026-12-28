@@ -88,3 +88,48 @@ def test_dinolizer_report_matches_the_result_and_the_apps_overlay(stub_models):
 
 def test_requirements_pin_the_notebook_kernel():
     assert "ipykernel==7.4.0" in (REPO / "requirements.txt").read_text().splitlines()
+
+
+# --- folder, labelled dataset and benchmarks -----------------------------------------
+
+def test_run_folder_equals_the_batch_rows_and_writes_the_csv(stub_models, tmp_path):
+    from forensics import batch
+
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    for i, (w, h) in enumerate([(1008, 700), (600, 520)]):
+        stubs.image(w, h, seed=i).save(folder / f"p{i}.png")
+    (folder / "notes.txt").write_text("not an image")
+    session = _session()
+    table, items = notebook.run_folder(session, folder, tmp_path / "out")
+    assert list(table["filename"]) == ["p0.png", "p1.png"] and list(table.columns) == batch.CSV_COLUMNS
+    expected = pd.DataFrame([batch.row(i) for i in items], columns=batch.CSV_COLUMNS)
+    pd.testing.assert_frame_equal(table, expected)
+    assert (tmp_path / "out" / "folder.csv").read_bytes() == batch.to_csv([batch.row(i) for i in items])
+
+
+def test_run_dataset_equals_the_evaluation_cli(stub_models, dataset_tree, permissions, tmp_path):
+    from evaluation import dataset, metrics, run
+
+    session = _session()
+    per_image, tables = notebook.run_dataset(session, dataset_tree, tmp_path / "out")
+    expected = run.evaluate(dataset.scan(dataset_tree), session.detectors, "public", session.settings.image_batch_size)
+    cost = [c for c in expected.columns if c.endswith(("_time_s", "_peak_mem_mb"))]   # differ per run
+    pd.testing.assert_frame_equal(per_image.drop(columns=cost), expected.drop(columns=cost))
+    assert set(tables) == set(metrics.summarise(expected))
+    assert (tmp_path / "out" / "dataset.csv").exists() and (tmp_path / "out" / "dataset_summary.csv").exists()
+
+
+def test_benchmark_dry_run_writes_nothing_and_the_run_writes_results(stub_models, tmp_path):
+    from test_benchmark_eval import _big_benchmark
+
+    root = _big_benchmark(tmp_path / "bench", sizes={"core": (2, 2), "cf": (1, 2)})
+    session = _session()
+    eta = notebook.benchmark_dry_run(session, root, ["core"], ["probe"])
+    assert set(eta) == {"probe"} and not (tmp_path / "out").exists()
+    table = notebook.run_benchmark(session, tmp_path / "out", root, ["core", "cf"], ["probe"], limit=None)
+    assert set(table["model"]) == {"probe"} and set(table["benchmark"]) == {"core", "cf", "all"}
+    assert {"predictions.csv", "tiles.csv", "results.json", "metrics.csv"} <= {p.name for p in (tmp_path / "out").iterdir()}
+    again = notebook.run_benchmark(session, tmp_path / "out", root, ["core", "cf"], ["probe"])   # resumes
+    pd.testing.assert_frame_equal(again.drop(columns=["time_mean_s", "time_p95_s", "peak_mem_mb"]),
+                                  table.drop(columns=["time_mean_s", "time_p95_s", "peak_mem_mb"]))
