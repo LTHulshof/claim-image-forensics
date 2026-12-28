@@ -179,7 +179,7 @@ def test_single_batch_and_csv_values_agree():
 
 
 def test_csv_appends_region_columns_after_existing_ones():
-    assert batch.CSV_COLUMNS[-14:-7] == ["probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
+    assert batch.CSV_COLUMNS[-16:-9] == ["probe_peak_mem_mb", "dinolizer_peak_mem_mb", "dtype",
                                       "dinolizer_regions", "dinolizer_largest_region_pct",
                                       "dinolizer_area_pct_090", "dinolizer_top01pct_mean"]
 
@@ -187,7 +187,7 @@ def test_csv_appends_region_columns_after_existing_ones():
 # --- PROBE tile columns (probe-tiles) ----------------------------------------
 
 def test_csv_appends_probe_tile_columns_last():
-    assert batch.CSV_COLUMNS[-7:] == ["probe_max_tile_score", "probe_tiles", "probe_tiles_over_05",
+    assert batch.CSV_COLUMNS[-9:-2] == ["probe_max_tile_score", "probe_tiles", "probe_tiles_over_05",
                                       "probe_unanalysed_pct",
                                       "probe_edge_tiles", "probe_tiles_over_05_edge", "probe_coverage_pct"]
     assert batch.CSV_COLUMNS[:12] == ["filename", "width", "height", "probe_score", "probe_label", "probe_time_s",
@@ -208,3 +208,19 @@ def test_probe_tile_metrics_agree_between_single_batch_and_csv():
     assert float(r["probe_coverage_pct"]) == 100.0
     assert float(r["probe_unanalysed_pct"]) == pytest.approx(round(single.unanalysed_pct, 4), abs=1e-12)
     assert float(r["probe_unanalysed_pct"]) == pytest.approx(4.0)
+
+
+# --- PROBE pixel-weighted columns (probe-weighted-scores) ----------------------
+
+def test_csv_appends_the_pixel_weighted_columns_last():
+    assert batch.CSV_COLUMNS[-2:] == ["probe_weighted_score", "probe_avg_tile_probability"]
+
+
+def test_pixel_weighted_columns_match_the_result():
+    data = _png_size(1008, 700)
+    single = stubs.probe_stub().predict(load_image(data))
+    (item,) = batch.process([("a.png", data)], {"probe": stubs.probe_stub()}, 1)
+    (r,) = list(csv.DictReader(io.StringIO(batch.to_csv([batch.row(item)]).decode())))
+    assert float(r["probe_weighted_score"]) == pytest.approx(round(single.weighted_score, 4), abs=1e-12)
+    assert float(r["probe_avg_tile_probability"]) == pytest.approx(round(single.average_tile_probability, 4),
+                                                                   abs=1e-12)
