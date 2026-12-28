@@ -73,6 +73,30 @@ def test_per_generator_recall_and_per_real_source_fpr():
 def test_summarise_per_benchmark_and_all():
     df = pd.concat([_frame(), _frame().assign(benchmark="cf")])
     out = m.summarise(df, 0.5, ("core", "reddit", "cf"))
-    assert list(out["probe"]) == ["core", "cf", "all"]
-    assert out["probe"]["all"]["counts"]["images"] == 20
-    assert out["probe"]["all"]["accuracy"] == pytest.approx(0.7)
+    assert list(out["probe"]) == ["score"] and list(out["probe"]["score"]) == ["core", "cf", "all"]
+    assert out["probe"]["score"]["all"]["counts"]["images"] == 20
+    assert out["probe"]["score"]["all"]["accuracy"] == pytest.approx(0.7)
+    assert out["probe"]["score"]["all"]["coverage_mean_pct"] is None
+
+
+def test_summarise_reports_each_aggregation_from_its_own_score_column():
+    # mean = S; max_regular and max_all only ever raise a score, so they flag more images.
+    max_regular = np.array([0.9, 0.8, 0.7, 0.6, 0.2, 0.6, 0.3, 0.2, 0.1, 0.05])   # one more AI caught
+    max_all = np.array([0.9, 0.8, 0.7, 0.6, 0.55, 0.6, 0.7, 0.2, 0.1, 0.05])     # plus one AI, one real
+    probe = _frame().assign(score_mean=S, score_max_regular=max_regular, score_max_all=max_all,
+                            coverage_pct=[100.0] * 5 + [80.0] * 5)
+    dino = _frame().assign(model="dinolizer", score=1 - S)
+    df = pd.concat([probe, dino])
+    out = m.summarise(df, 0.5, ("core",), {"probe": ("mean", "max_regular", "max_all"), "dinolizer": ("max",)})
+    assert list(out["probe"]) == ["mean", "max_regular", "max_all"] and list(out["dinolizer"]) == ["max"]
+    counts = {a: {k: out["probe"][a]["core"]["counts"][k] for k in ("tp", "fp", "tn", "fn")} for a in out["probe"]}
+    assert counts == {"mean": {"tp": 3, "fp": 1, "tn": 4, "fn": 2},
+                      "max_regular": {"tp": 4, "fp": 1, "tn": 4, "fn": 1},
+                      "max_all": {"tp": 5, "fp": 2, "tn": 3, "fn": 0}}
+    assert out["probe"]["max_regular"]["core"]["recall"] == pytest.approx(0.8)
+    assert out["probe"]["max_all"]["core"]["precision"] == pytest.approx(5 / 7)
+    assert out["probe"]["max_all"]["core"]["specificity"] == pytest.approx(0.6)
+    assert out["probe"]["mean"]["core"] == m.evaluate_group(_frame().assign(coverage_pct=probe["coverage_pct"]), 0.5)
+    assert out["probe"]["mean"]["all"]["coverage_mean_pct"] == pytest.approx(90.0)
+    dino_alone = m.summarise(dino, 0.5, ("core",))["dinolizer"]["score"]
+    assert out["dinolizer"]["max"] == dino_alone

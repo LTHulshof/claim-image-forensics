@@ -185,7 +185,8 @@ def test_batch_detail_matches_single_view(app):
 # --- PROBE tile map (probe-tiles) --------------------------------------------
 
 PROBE_METRICS = ["P(AI-generated)", "Highest local AI probability", "Tiles > 0.5", "Coverage",
-                 "Outside upstream score"]
+                 "Outside upstream score", "Pixel-weighted score (whole image)",
+                 "Average tile probability (pixel-weighted, incl. edge tiles)"]
 
 
 def _run_probe(at, png):
@@ -204,6 +205,10 @@ def test_single_probe_view_shows_tile_map_metrics_and_table(app):
     values = {m.label: m.value for m in app.metric}
     assert values["Tiles > 0.5"].endswith("/ 9") and values["Coverage"] == "100.00%"
     assert values["Outside upstream score"] == "4.00%"
+    helps = {m.label: m.help for m in app.metric}
+    assert "label uses P(AI-generated)" in helps["Pixel-weighted score (whole image)"]
+    assert "not a detection score" in helps["Average tile probability (pixel-weighted, incl. edge tiles)"]
+    assert 0 <= float(values["Pixel-weighted score (whole image)"]) <= 1
     captions = " ".join(c.value for c in app.caption)
     assert "our addition, not upstream" in captions
     assert "bottom 28 px outside the upstream score (4.0% of the image), analysed by edge tiles." in captions
@@ -240,7 +245,8 @@ def test_batch_probe_view_matches_single_view(app):
     assert not app.exception and stubs.PREDICT_CALLS["n"] == 1
     _run_probe(app, png)
     values = [m.value for m in app.metric]
-    assert values[:5] == values[5:] == batch_values
+    n = len(PROBE_METRICS)
+    assert values[:n] == values[n:] == batch_values
 
 
 # --- legend and hover chart (probe-tile-legend) ------------------------------

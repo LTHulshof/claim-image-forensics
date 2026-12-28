@@ -58,6 +58,11 @@ class ProbeResult:
         return _sigmoid(max(logits)) if logits else 0.0
 
     @property
+    def max_regular_score(self) -> float:
+        """Highest AI probability of the regular (upstream) tiles only: sigmoid of their maximum logit."""
+        return _sigmoid(max(self.tile_logits)) if self.tile_logits else 0.0
+
+    @property
     def max_tile_score(self) -> float:
         """Kept for the CSV column probe_max_tile_score; now covers edge tiles too."""
         return self.max_local_score
@@ -100,6 +105,46 @@ class ProbeResult:
         bottom, right = self.unanalysed_px
         covered = (width - right) * (height - bottom)
         return (1 - covered / (width * height)) * 100.0
+
+    # --- pixel weights (our addition): every pixel counts once ------------------
+
+    @property
+    def tile_weights(self) -> list[float]:
+        """One weight per tile in all_tiles order: the share of its pixels no earlier tile covers.
+
+        Regular 1, right r/size, bottom b/size, corner r*b/size**2, with r and b the right and
+        bottom remainders of the tiled image (read from the edge boxes, which are in tiled-image
+        pixels, so a padded image needs no special case). The weights add up to the tiled area
+        divided by size**2.
+        """
+        size = self.tile_size
+        right = next((x + size - self.tile_cols * size for x, _, k in self.edge_boxes if k == "right"), 0)
+        bottom = next((y + size - self.tile_rows * size for _, y, k in self.edge_boxes if k == "bottom"), 0)
+        share = {"right": right / size, "bottom": bottom / size, "corner": right * bottom / (size * size)}
+        return [1.0] * len(self.tile_logits) + [share[k] for _, _, k in self.edge_boxes]
+
+    @property
+    def weighted_score(self) -> float:
+        """Pixel-weighted score: sigmoid of the pixel-weighted mean logit over all tiles.
+
+        The upstream score extended to the whole image; equals `score` without edge tiles.
+        Information only: score and label stay upstream's.
+        """
+        if not self.edge_logits:
+            # Same definition; return upstream's own value, whose mean is taken in float32.
+            return self.score if self.tile_logits else 0.5
+        logits = self.tile_logits + self.edge_logits
+        weights = self.tile_weights
+        return _sigmoid(sum(w * v for w, v in zip(weights, logits)) / sum(weights))
+
+    @property
+    def average_tile_probability(self) -> float:
+        """Pixel-weighted mean of the tile probabilities over all tiles. Information only."""
+        logits = self.tile_logits + self.edge_logits
+        if not logits:
+            return 0.0
+        weights = self.tile_weights
+        return sum(w * _sigmoid(v) for w, v in zip(weights, logits)) / sum(weights)
 
 
 def _sigmoid(x: float) -> float:

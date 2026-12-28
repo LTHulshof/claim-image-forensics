@@ -10,9 +10,11 @@ licences are non-commercial: results are for internal research and evaluation.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import gc
 import json
+import math
 import sys
 import time
 from collections.abc import Callable
@@ -118,8 +120,22 @@ SCORES: dict[str, Callable] = {
     "probe": lambda result: result.score,           # upstream P(AI-generated)
     "dinolizer": lambda result: result.max_score,   # highest local AI probability (image-level proxy)
 }
+# PROBE image scores from one prediction, in report order. `score` / `prediction` stay the mean (upstream).
+PROBE_AGGREGATIONS: dict[str, Callable] = {
+    "mean": lambda result: result.score,                       # sigmoid of the mean regular-tile logit
+    "max_regular": lambda result: result.max_regular_score,    # highest regular-tile probability
+    "max_all": lambda result: result.max_local_score,          # highest probability incl. edge tiles
+    "weighted": lambda result: result.weighted_score,          # pixel-weighted score, whole image
+    "avg_prob_weighted": lambda result: result.average_tile_probability,  # pixel-weighted mean probability
+}
+AGGREGATIONS = {"probe": tuple(PROBE_AGGREGATIONS), "dinolizer": ("max",)}
 PRED_COLUMNS = ["model", "benchmark", "file", "label", "generator", "format", "score", "prediction",
-                "error", "time_s", "peak_mem_mb"]
+                "error", "time_s", "peak_mem_mb", "n_tiles_regular", "n_tiles_edge", "coverage_pct",
+                *(f"score_{a}" for a in PROBE_AGGREGATIONS), *(f"prediction_{a}" for a in PROBE_AGGREGATIONS)]
+NUMERIC_COLUMNS = ("score", "time_s", "peak_mem_mb", "n_tiles_regular", "n_tiles_edge", "coverage_pct",
+                   *(f"score_{a}" for a in PROBE_AGGREGATIONS))
+TILE_COLUMNS = ["model", "benchmark", "file", "label", "generator", "tile", "kind", "x0", "y0", "x1", "y1",
+                "logit", "probability", "padded", "weight"]
 PROGRESS_EVERY = 25
 # Parameters that must match to resume a run.
 RESUME_KEYS = ("root", "benchmarks", "models", "limit", "seed", "threshold", "device", "dtype",
@@ -133,21 +149,72 @@ def done_pairs(predictions: Path) -> set[tuple[str, str]]:
         return {(r["model"], r["file"]) for r in csv.DictReader(fh)}
 
 
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
+
+
+def probe_columns(result, threshold: float) -> dict:
+    """The extra predictions.csv columns of one PROBE result."""
+    row = {"n_tiles_regular": len(result.tile_logits), "n_tiles_edge": len(result.edge_logits),
+           "coverage_pct": round(result.coverage_pct, 4)}
+    for name, fn in PROBE_AGGREGATIONS.items():
+        score = float(fn(result))
+        row[f"score_{name}"], row[f"prediction_{name}"] = score, int(score > threshold)
+    return row
+
+
+def tile_rows(item: Item, result) -> list[dict]:
+    """One tiles.csv row per PROBE tile: regular in unfold order, then the edge tiles.
+
+    Boxes are in the pixels of the image PROBE tiles (the repeat-padded one when `padded`).
+    """
+    size = result.tile_size
+    return [{"model": "probe", "benchmark": item.benchmark, "file": item.file, "label": item.label,
+             "generator": item.generator, "tile": n, "kind": kind, "x0": x, "y0": y, "x1": x + size,
+             "y1": y + size, "logit": logit, "probability": _sigmoid(logit), "padded": int(result.padded),
+             "weight": weight}
+            for n, ((x, y, kind, logit), weight) in enumerate(zip(result.all_tiles, result.tile_weights))]
+
+
+def trim_tiles(tiles: Path, done: set[tuple[str, str]]) -> None:
+    """Drop tile rows of images without a prediction row (a crash between the two writes)."""
+    if not tiles.exists():
+        return
+    with tiles.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    kept = [r for r in rows if (r["model"], r["file"]) in done]
+    if len(kept) != len(rows):
+        with tiles.open("w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=TILE_COLUMNS)
+            writer.writeheader()
+            writer.writerows(kept)
+
+
 def score_items(model: str, detector, items: list[Item], root: Path, threshold: float, predictions: Path,
                 image_batch_size: int = 1, log=print) -> None:
     """Score every item not yet in `predictions` and append one row per image as it goes.
 
-    Images are decoded `image_batch_size` at a time and scored one by one.
+    Images are decoded `image_batch_size` at a time and scored one by one. PROBE also
+    appends its tiles to tiles.csv next to `predictions`, each image's tiles right
+    before its prediction row.
     """
     skip = done_pairs(predictions)
+    tiles = predictions.parent / "tiles.csv"
+    trim_tiles(tiles, skip)
     todo = [i for i in items if (model, i.file) not in skip]
     resumed = len(items) - len(todo)
     new_file = not predictions.exists()
     start, done = time.perf_counter(), 0
-    with predictions.open("a", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=PRED_COLUMNS)
+    new_tiles = not tiles.exists()
+    with predictions.open("a", newline="") as fh, \
+            (tiles.open("a", newline="") if model == "probe" else contextlib.nullcontext()) as tfh:
+        writer = csv.DictWriter(fh, fieldnames=PRED_COLUMNS, restval="")
+        tile_writer = csv.DictWriter(tfh, fieldnames=TILE_COLUMNS) if tfh else None
         if new_file:
             writer.writeheader()
+        if tile_writer and new_tiles:
+            tile_writer.writeheader()
+            tfh.flush()
         for first in range(0, len(todo), image_batch_size):
             chunk = todo[first:first + image_batch_size]
             decoded = []
@@ -170,6 +237,10 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
                         score = float(SCORES[model](result))
                         row.update(score=score, prediction=int(score > threshold),
                                    peak_mem_mb=result.run.peak_mem_mb if result.run else "")
+                        if model == "probe":
+                            row.update(probe_columns(result, threshold))
+                            tile_writer.writerows(tile_rows(item, result))
+                            tfh.flush()
                     except Exception as exc:  # noqa: BLE001
                         row["error"] = f"predict: {exc}"
                 row["time_s"] = round(decode_s + time.perf_counter() - t0, 4)
@@ -186,12 +257,20 @@ def score_items(model: str, detector, items: list[Item], root: Path, threshold: 
 
 def load_predictions(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path, keep_default_na=False, dtype={"error": str, "format": str, "generator": str})
-    for col in ("score", "time_s", "peak_mem_mb"):
+    for col in NUMERIC_COLUMNS:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
 
 
 def check_resume(out_dir: Path, params: dict) -> None:
+    predictions = out_dir / "predictions.csv"
+    if predictions.exists():
+        with predictions.open(newline="") as fh:
+            header = next(csv.reader(fh), [])
+        missing = [c for c in PRED_COLUMNS if c not in header]
+        if missing:
+            raise BenchmarkError(f"{predictions} was written by an older version (missing columns: "
+                                 f"{', '.join(missing)}); start a new run with another --out")
     saved = json.loads((out_dir / "run.json").read_text())["parameters"]
     changed = [k for k in RESUME_KEYS if saved.get(k) != params.get(k)]
     if changed:
@@ -225,7 +304,7 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
         del detector
         gc.collect()
     predictions = load_predictions(out_dir / "predictions.csv")
-    summary = benchmark_metrics.summarise(predictions, params["threshold"], ORDER)
+    summary = benchmark_metrics.summarise(predictions, params["threshold"], ORDER, AGGREGATIONS)
     write_results(out_dir, summary, run, items, predictions)
     return summary
 
@@ -235,7 +314,19 @@ def evaluate(items: list[Item], params: dict, factory: Callable[[str], object], 
 UPSTREAM_KEYS = {"probe": "PROBE", "dinolizer": "DINOLIZER"}
 NOTES = {
     "labels": "1 = AI-generated (positive), 0 = real.",
-    "probe_score": "PROBE-DINOv2: upstream P(AI-generated), sigmoid of the mean tile logit.",
+    "probe_score": "PROBE-DINOv2, five image scores from the same tiles: mean = upstream P(AI-generated), "
+                   "sigmoid of the mean regular-tile logit (the 'score' column); max_regular = highest "
+                   "regular-tile probability; max_all = highest probability over regular and edge tiles; "
+                   "weighted = pixel-weighted score over all tiles; avg_prob_weighted = pixel-weighted mean "
+                   "tile probability (see pixel_weights).",
+    "edge_tiles": "Edge tiles (our addition) cover the right/bottom strips the regular 336 px grid drops; "
+                  "they count in max_all, weighted and avg_prob_weighted, never in the mean. Every tile is in "
+                  "tiles.csv.",
+    "pixel_weights": "weighted = sigmoid of the mean logit over all tiles and avg_prob_weighted = mean tile "
+                     "probability, each tile weighted by the share of its pixels no earlier tile covers "
+                     "(regular 1, right r/336, bottom b/336, corner rb/336^2; the weight column of tiles.csv), "
+                     "so every pixel counts once. Our construction, information only: PROBE was trained and "
+                     "evaluated with the mean.",
     "dinolizer_score": "DinoLizer: highest local AI probability of its full-resolution map, used as an "
                        "image-level proxy; DinoLizer is a localisation model.",
     "threshold": "Predictions use the threshold in parameters; best_f1_threshold is reported only, never applied.",
@@ -248,7 +339,8 @@ NOTES = {
 }
 FLAT_KEYS = ("accuracy", "precision", "recall", "f1", "specificity", "fpr", "fnr", "balanced_accuracy", "mcc",
              "roc_auc", "average_precision", "recall_at_fpr_1pct", "recall_at_fpr_5pct", "best_f1_threshold",
-             "best_f1", "brier", "mean_score_real", "mean_score_ai", "time_mean_s", "time_p95_s", "peak_mem_mb")
+             "best_f1", "brier", "mean_score_real", "mean_score_ai", "time_mean_s", "time_p95_s", "peak_mem_mb",
+             "coverage_mean_pct")
 
 
 def _now() -> str:
@@ -313,9 +405,11 @@ def environment() -> dict:
 
 def metrics_table(summary: dict) -> pd.DataFrame:
     rows = []
-    for model, sets in summary.items():
-        for name, g in sets.items():
-            rows.append({"model": model, "benchmark": name, **g["counts"], **{k: g[k] for k in FLAT_KEYS}})
+    for model, aggs in summary.items():
+        for agg, sets in aggs.items():
+            for name, g in sets.items():
+                rows.append({"model": model, "aggregation": agg, "benchmark": name, **g["counts"],
+                             **{k: g[k] for k in FLAT_KEYS}})
     return pd.DataFrame(rows)
 
 
@@ -435,15 +529,20 @@ def dry_run(items: list[Item], params: dict, factory: Callable[[str], object], l
 
 
 def headline(summary: dict) -> str:
-    lines = [f"{'model':<10} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} {'AUC':>6} {'R@5%FPR':>8}"]
+    lines = [f"{'model':<10} {'score':<17} {'set':<7} {'n':>6} {'acc':>6} {'prec':>6} {'recall':>6} {'F1':>6} "
+             f"{'AUC':>6} {'R@5%FPR':>8} {'cover%':>7}"]
 
     def f(v):
         return "   n/a" if v is None else f"{v:6.3f}"
 
-    for model, sets in summary.items():
-        for name, g in sets.items():
-            lines.append(f"{model:<10} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} {f(g['precision'])} "
-                         f"{f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   {f(g['recall_at_fpr_5pct'])}")
+    for model, aggs in summary.items():
+        for name in next(iter(aggs.values()), {}):              # per set, the model's scores together
+            for agg, sets in aggs.items():
+                g = sets[name]
+                cover = "    n/a" if g.get("coverage_mean_pct") is None else f"{g['coverage_mean_pct']:7.1f}"
+                lines.append(f"{model:<10} {agg:<17} {name:<7} {g['counts']['scored']:>6} {f(g['accuracy'])} "
+                             f"{f(g['precision'])} {f(g['recall'])} {f(g['f1'])} {f(g['roc_auc'])}   "
+                             f"{f(g['recall_at_fpr_5pct'])} {cover}")
     return "\n".join(lines)
 
 

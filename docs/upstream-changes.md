@@ -85,6 +85,12 @@ Conclusions:
 - They do not make PROBE sensitive to thin strips or small blocks; DinoLizer remains the tool for small local edits.
 - The highest local probability stays a secondary, unvalidated indicator.
 
+**Pixel weights (probe-weighted-scores, our addition).** `ProbeResult.tile_weights` gives each tile the share of its 336 × 336 pixels that no earlier tile covers: regular 1, right r/336, bottom b/336, corner r·b/336², with r and b the right and bottom remainders of the tiled image (read from the edge boxes, so padded images use the padded size, as the boxes do). They add up to the tiled area / 336², so every pixel counts once.
+- `weighted_score`: sigmoid of the weighted mean logit over all tiles. It is upstream's score extended to the whole image. Without edge tiles it returns `score` itself, because the definition is the same and upstream takes its mean in float32.
+- `average_tile_probability`: weighted mean of the tile probabilities.
+- Both are information only. `score`, `logit` and `label` are untouched, and the model code did not change.
+- On the 501-image benchmark sample, the pixel-weighted score had ROC AUC 0.884 against 0.882 for the upstream score, with 8 of 501 labels at 0.5 different: within chance at this sample size.
+
 ## DinoLizer (`forensics/dinolizer.py`)
 
 Method preserved:

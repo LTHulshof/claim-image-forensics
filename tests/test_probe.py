@@ -211,6 +211,7 @@ def test_result_metrics_cover_regular_and_edge_tiles():
     result.edge_logits = [-2.0, 4.0, -1.0]
     assert result.max_local_score == pytest.approx(1 / (1 + math.exp(-4.0)))
     assert result.max_tile_score == result.max_local_score
+    assert result.max_regular_score == pytest.approx(1 / (1 + math.exp(3.0)))  # edge tiles ignored
     assert (result.tiles_over_05_regular, result.tiles_over_05_edge, result.tiles_over_05) == (0, 1, 1)
     assert result.coverage_pct == pytest.approx(100.0)
     assert result.unanalysed_pct == pytest.approx(100 * 28 / 700)
@@ -219,9 +220,63 @@ def test_result_metrics_cover_regular_and_edge_tiles():
 def test_exact_multiple_has_no_edge_tiles():
     result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
     assert result.edge_boxes == [] and result.edge_logits == [] and result.coverage_pct == 100.0
+    assert result.max_regular_score == result.max_local_score
+
+
+def test_max_regular_score_without_tiles_is_zero():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
+    result.tile_logits, result.edge_logits = [], []
+    assert result.max_regular_score == result.max_local_score == 0.0
 
 
 def test_padded_image_gets_edge_tiles_and_full_coverage():
     result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(300, 700, seed=7))
     assert result.padded and result.n_patches == 2
     assert len(result.edge_boxes) == 4 and result.coverage_pct == 100.0
+
+
+# --- pixel weights (probe-weighted-scores) ---------------------------------------
+
+def _sigmoid(x):
+    return 1 / (1 + math.exp(-x))
+
+
+def test_tile_weights_are_the_share_of_new_pixels():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1100, 800, seed=8))
+    r, b = 1100 - 3 * 336, 800 - 2 * 336                                     # 92, 128
+    kinds = [k for _, _, k, _ in result.all_tiles]
+    expected = {"regular": 1.0, "right": r / 336, "bottom": b / 336, "corner": r * b / 336 ** 2}
+    assert result.tile_weights == pytest.approx([expected[k] for k in kinds])
+    assert kinds.count("right") == 2 and kinds.count("bottom") == 3 and kinds.count("corner") == 1
+    assert sum(result.tile_weights) == pytest.approx(1100 * 800 / 336 ** 2)
+
+
+def test_weighted_score_and_average_match_hand_computed_values():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1100, 800, seed=9))
+    result.tile_logits = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+    result.edge_logits = [4.0, -4.0, 1.0, 2.0, -3.0, 5.0]                  # right x2, bottom x3, corner
+    w = [1.0] * 6 + [92 / 336] * 2 + [128 / 336] * 3 + [92 * 128 / 336 ** 2]
+    logits = result.tile_logits + result.edge_logits
+    mean_logit = sum(a * b for a, b in zip(w, logits)) / sum(w)
+    assert result.weighted_score == pytest.approx(_sigmoid(mean_logit))
+    assert result.average_tile_probability == pytest.approx(
+        sum(a * _sigmoid(b) for a, b in zip(w, logits)) / sum(w))
+
+
+def test_without_edge_tiles_the_weighted_score_is_the_upstream_score():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672, seed=10))
+    assert result.edge_logits == [] and result.tile_weights == [1.0] * 6
+    assert result.weighted_score == result.score
+    assert result.average_tile_probability == pytest.approx(sum(result.tile_scores) / 6)
+
+
+def test_padded_image_weights_refer_to_the_padded_image():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(300, 700, seed=11))
+    assert result.padded                                                   # tiled as 600 x 700
+    assert sum(result.tile_weights) == pytest.approx(600 * 700 / 336 ** 2)
+
+
+def test_weighted_values_without_tiles():
+    result = probe.ProbeDetector(model=MeanPixelModel()).predict(_image(1008, 672))
+    result.tile_logits, result.edge_logits, result.edge_boxes = [], [], []
+    assert result.tile_weights == [] and result.weighted_score == 0.5 and result.average_tile_probability == 0.0

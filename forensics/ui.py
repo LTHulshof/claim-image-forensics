@@ -104,6 +104,15 @@ def show_probe_view(base, original_size: tuple[int, int], result: ProbeResult, k
     cols[3].metric("Outside upstream score", pct(result.unanalysed_pct),
                    help="Share of the image outside every regular tile: upstream drops it, so the "
                         "P(AI-generated) score ignores it. Edge tiles analyse it.")
+    cols = st.columns(2)
+    cols[0].metric("Pixel-weighted score (whole image)", f"{result.weighted_score:.3f}",
+                   help="The upstream score extended to every pixel: sigmoid of the mean logit over all "
+                        "tiles, edge tiles weighted by the new pixels they add. Tracked for research; the "
+                        "label uses P(AI-generated).")
+    cols[1].metric("Average tile probability (pixel-weighted, incl. edge tiles)",
+                   f"{result.average_tile_probability:.3f}",
+                   help="Mean of the tile probabilities, each tile weighted by the new pixels it adds. "
+                        "Information only, not a detection score.")
     st.caption("Tile scores and edge tiles are our addition, not upstream, and not yet validated as a "
                "localisation signal: an indicator for further investigation, not proof.")
     if result.padded:

@@ -26,6 +26,8 @@ CSV_COLUMNS = [
     "probe_max_tile_score", "probe_tiles", "probe_tiles_over_05", "probe_unanalysed_pct",
     # appended for PROBE edge tiles (probe-edge-tiles); probe_max_tile_score now covers them too
     "probe_edge_tiles", "probe_tiles_over_05_edge", "probe_coverage_pct",
+    # appended for PROBE's pixel-weighted numbers (probe-weighted-scores); information only
+    "probe_weighted_score", "probe_avg_tile_probability",
 ]
 
 
@@ -136,6 +138,8 @@ def row(item: BatchItem) -> dict:
         "probe_edge_tiles": len(p.edge_logits) if p else "",
         "probe_tiles_over_05_edge": p.tiles_over_05_edge if p else "",
         "probe_coverage_pct": _round(p and p.coverage_pct, 4),
+        "probe_weighted_score": _round(p and p.weighted_score),
+        "probe_avg_tile_probability": _round(p and p.average_tile_probability),
         **item.extra,
     }
 
