@@ -207,9 +207,10 @@ def test_tile_table_lists_every_tile_with_its_kind_highest_first():
     assert [row["tile"] for row in table] == [7, 2, 6, 4, 9, 1, 5, 3, 8]
     assert table[0] == {"tile": 7, "kind": "bottom", "row": None, "col": None,
                         "x0": 0, "y0": 364, "x1": 336, "y1": 700,
-                        "logit": 5.0, "probability": round(1 / (1 + math.exp(-5)), 4)}
+                        "logit": 5.0, "probability": round(1 / (1 + math.exp(-5)), 4),
+                        "weight": round(28 / 336, 4)}                         # bottom strip of 28 px
     assert table[1] == {"tile": 2, "kind": "regular", "row": 1, "col": 2, "x0": 336, "y0": 0, "x1": 672, "y1": 336,
-                        "logit": 4.0, "probability": round(1 / (1 + math.exp(-4)), 4)}
+                        "logit": 4.0, "probability": round(1 / (1 + math.exp(-4)), 4), "weight": 1.0}
 
 
 def test_caption_when_everything_is_covered():
@@ -349,3 +350,9 @@ def test_legend_sits_below_the_picture_and_its_gradient_is_visible():
     legend = d["layer"][1]["encoding"]["color"]["legend"]
     assert legend["gradientOpacity"] == 1
     assert d["layer"][0]["mark"]["height"] == d["height"]  # picture fills exactly the plot area
+
+
+def test_tile_table_weights_follow_tile_weights():
+    result = _result([0.0, 4.0, -2.0, 1.0, -1.0, 2.0], 2, 3, (1008, 700), edges=[5.0, -5.0, 0.5])
+    by_tile = {row["tile"]: row["weight"] for row in tiles.tile_table(result)}
+    assert [by_tile[i + 1] for i in range(9)] == [round(w, 4) for w in result.tile_weights]

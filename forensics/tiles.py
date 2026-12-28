@@ -138,19 +138,20 @@ def unanalysed_caption(result: ProbeResult) -> str:
 
 
 def tile_table(result: ProbeResult) -> list[dict]:
-    """Every tile (regular and edge) with kind, position, logit and probability, highest first.
+    """Every tile (regular and edge) with kind, position, logit, probability and weight, highest first.
 
     Tile numbers follow ProbeResult.all_tiles: regular tiles in unfold order, then edge tiles.
     Row and column are given for regular tiles only.
     """
     size, cols = result.tile_size, result.tile_cols
     rows = []
-    for i, (x, y, kind, logit) in enumerate(result.all_tiles):
+    for i, ((x, y, kind, logit), weight) in enumerate(zip(result.all_tiles, result.tile_weights)):
         regular = kind == "regular"
         rows.append({"tile": i + 1, "kind": kind,
                      "row": i // cols + 1 if regular else None, "col": i % cols + 1 if regular else None,
                      "x0": x, "y0": y, "x1": x + size, "y1": y + size,
-                     "logit": round(logit, 4), "probability": round(_sigmoid(logit), 4)})
+                     "logit": round(logit, 4), "probability": round(_sigmoid(logit), 4),
+                     "weight": round(weight, 4)})
     return sorted(rows, key=lambda row: (-row["probability"], row["tile"]))
 
 
