@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="per-image CSV")
     parser.add_argument("--summary", type=Path, help="summary CSV (default: <out>_summary.csv)")
     parser.add_argument("--models", default=",".join(MODEL_KEYS))
-    parser.add_argument("--device", choices=("auto", "mps", "cpu"), default="auto")
+    parser.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default="auto")
     parser.add_argument("--dtype", choices=("fp32", "fp16"), default="fp32")
     parser.add_argument("--image-batch-size", type=int, default=4)
     parser.add_argument("--probe-patch-batch-size", type=int, default=8)

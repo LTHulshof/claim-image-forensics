@@ -6,10 +6,9 @@ from pathlib import Path
 import sys
 
 import pytest
-import torch
 
 from conftest import REPO, reference_dir
-from forensics import MODELS_DIR, images, probe
+from forensics import MODELS_DIR, images, probe, runtime
 
 pytestmark = pytest.mark.weights
 
@@ -36,7 +35,9 @@ params = dict(blur_prob=0.0, blur_sig_min=0.0, blur_sig_max=3.0, blur_sig=0.0, j
               noise_prob=0.0, noise_std_min=0.0, noise_std_max=50.0, noise_std=0.0, resize_prob=0.0,
               resize_scale_min=0.5, resize_scale_max=2.0, resize_scale=1.0, pad_mode="repeat")
 ev.dataset = ev.EvaluateDataset([real, fake], crop_size=336, fake_equal_real=False, data_augment_params=params)
-loader = DataLoader(ev.dataset, batch_size=8, shuffle=False, num_workers=0, collate_fn=ev.collate_fn)
+# batch_size 1: each image's score is the mean of its own patches, so the batch size does not change the
+# result, and 8 images' patches at once need several GB in DINOv2-large's attention on CPU.
+loader = DataLoader(ev.dataset, batch_size=1, shuffle=False, num_workers=0, collate_fn=ev.collate_fn)
 model = dino_classifier(model_name=backbone, classifier_type="linear", feature_pooling="cls")
 model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True)["model_state_dict"], strict=True)
 model.eval()
@@ -45,12 +46,38 @@ print("JSON" + json.dumps(dict(zip(ev.dataset.image_paths, [float(p) for p in y_
 """
 
 
+MAX_SIDE = 1024        # the documented measurements used the genuine photos scaled to at most 1024 px
+SUFFIXES = (".jpg", ".jpeg", ".png")
+
+
+def _scaled_copy(src_dir: Path, dst_dir: Path, max_side: int = MAX_SIDE) -> Path:
+    """Copies of the images with the long side at most max_side; smaller images are copied unchanged.
+
+    scripts/fetch_validation_images.py keeps the full-resolution originals (up to 4825 x 2960). Upstream
+    and the adapter both read these copies, so the comparison stays exact; EXIF is dropped (no rotation).
+    """
+    from PIL import Image
+
+    dst_dir.mkdir(parents=True)
+    for path in sorted(src_dir.iterdir()):
+        if path.suffix.lower() not in SUFFIXES:
+            continue
+        with Image.open(path) as image:
+            if max(image.size) <= max_side:
+                (dst_dir / path.name).write_bytes(path.read_bytes())
+                continue
+            image = image.convert("RGB")
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            image.save(dst_dir / path.name, quality=95)
+    return dst_dir
+
+
 @pytest.fixture(scope="module")
-def folders():
+def folders(tmp_path_factory):
     real, fake = reference_dir() / "real", reference_dir() / "fake"
     if not (real.is_dir() and fake.is_dir()):
         pytest.skip(f"reference images missing: {real} and {fake}")
-    return real, fake
+    return _scaled_copy(real, tmp_path_factory.mktemp("parity") / "real"), fake
 
 
 def _adapter_scores(device, paths):
@@ -66,12 +93,12 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, rec
          str(MODELS_DIR / probe.CHECKPOINT), str(MODELS_DIR / probe.BACKBONE_DIR)],
         capture_output=True, text=True, cwd=REPO,
         env={"PYTHONPATH": str(REPO), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PATH": "/usr/bin:/bin",
-             "NO_ALBUMENTATIONS_UPDATE": "1", **_thread_env()},
+             "NO_ALBUMENTATIONS_UPDATE": "1", "CUDA_VISIBLE_DEVICES": "", **_thread_env()},
     )
     assert out.returncode == 0, out.stderr[-2000:]
     upstream_scores = json.loads(out.stdout.split("JSON", 1)[1])
     paths = [p for folder in folders for p in sorted(folder.iterdir())
-             if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
+             if p.suffix.lower() in SUFFIXES]
     ours = _adapter_scores("cpu", paths)
     diffs = {Path(p).name: abs(ours[p] - s) for p, s in upstream_scores.items()}
     record("probe_vs_upstream_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
@@ -82,13 +109,18 @@ def test_adapter_matches_upstream_on_cpu(weights_ready, no_network, folders, rec
         assert ours[path] == pytest.approx(score, abs=1e-3), path
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
-def test_mps_matches_cpu(weights_ready, no_network, folders, record):
+GPUS = [pytest.param(gpu, marks=pytest.mark.skipif(gpu not in runtime.available_devices(),
+                                                 reason=f"{gpu.upper()} not available"))
+        for gpu in ("mps", "cuda")]
+
+
+@pytest.mark.parametrize("gpu", GPUS)
+def test_gpu_matches_cpu(gpu, weights_ready, no_network, folders, record):
     paths = [p for folder in folders for p in sorted(folder.iterdir())
-             if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
-    cpu, mps = _adapter_scores("cpu", paths), _adapter_scores("mps", paths)
-    diffs = {Path(p).name: abs(mps[p] - cpu[p]) for p in cpu}
-    record("probe_mps_vs_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
+             if p.suffix.lower() in SUFFIXES]
+    cpu, gpu_scores = _adapter_scores("cpu", paths), _adapter_scores(gpu, paths)
+    diffs = {Path(p).name: abs(gpu_scores[p] - cpu[p]) for p in cpu}
+    record(f"probe_{gpu}_vs_cpu", {"n_images": len(diffs), "max_abs_score_diff": max(diffs.values()),
                                 "mean_abs_score_diff": sum(diffs.values()) / len(diffs)})
     for path in cpu:
-        assert mps[path] == pytest.approx(cpu[path], abs=0.01), path
+        assert gpu_scores[path] == pytest.approx(cpu[path], abs=0.01), path

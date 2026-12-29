@@ -28,24 +28,71 @@ def test_offline_is_set_before_transformers_import():
     assert out.stdout.strip() == "1"
 
 
-@pytest.mark.parametrize("available,preferred,expected", [
-    (True, None, "mps"), (False, None, "cpu"), (True, "cpu", "cpu"), (False, "mps", "cpu"), (True, "auto", "mps"),
+@pytest.mark.parametrize("mps,cuda,preferred,expected", [
+    (True, False, None, "mps"), (False, False, None, "cpu"), (True, False, "cpu", "cpu"),
+    (False, False, "mps", "cpu"), (True, False, "auto", "mps"),
+    (False, True, None, "cuda"), (False, True, "cuda", "cuda"), (False, False, "cuda", "cpu"),
+    (False, True, "cpu", "cpu"), (False, True, "mps", "cpu"), (True, True, "cuda", "cuda"),
 ])
-def test_select_device(monkeypatch, available, preferred, expected):
+def test_select_device(monkeypatch, mps, cuda, preferred, expected):
     monkeypatch.delenv("FORENSICS_DEVICE", raising=False)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: available)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    monkeypatch.setattr(runtime, "cuda_usable", lambda: cuda)
     assert runtime.select_device(preferred) == expected
+
+
+def test_available_devices_fastest_first(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    monkeypatch.setattr(runtime, "cuda_usable", lambda: True)
+    assert runtime.available_devices() == ["cuda", "cpu"]
+    monkeypatch.setattr(runtime, "cuda_usable", lambda: False)
+    assert runtime.available_devices() == ["cpu"]
 
 
 def test_select_device_env_override(monkeypatch):
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     monkeypatch.setenv("FORENSICS_DEVICE", "cpu")
     assert runtime.select_device() == "cpu"
+    monkeypatch.setattr(runtime, "cuda_usable", lambda: True)
+    monkeypatch.setenv("FORENSICS_DEVICE", "cuda")
+    assert runtime.select_device() == "cuda"
 
 
-def test_select_device_rejects_cuda():
-    with pytest.raises(ValueError):
-        runtime.select_device("cuda")
+def test_select_device_rejects_unknown():
+    with pytest.raises(ValueError, match="mps, cuda or cpu"):
+        runtime.select_device("tpu")
+
+
+@pytest.mark.parametrize("capability,archs,expected", [
+    ((6, 1), ["sm_50", "sm_60", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"], True),   # GTX 1050, cu126
+    ((6, 1), ["sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"], False),         # GTX 1050, CUDA 13
+    ((8, 9), ["sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"], True),          # RTX 4090: sm_86 runs on 8.9
+    ((12, 0), ["sm_80", "sm_90", "sm_100", "sm_120"], True),
+    ((7, 0), ["sm_75", "sm_80", "compute_70"], True),                                  # PTX
+    ((6, 1), ["sm_90a", "compute_75"], False),
+])
+def test_cuda_usable_checks_the_gpu_against_the_build(monkeypatch, capability, archs, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: archs)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: f"GPU {capability}")
+    assert runtime.cuda_usable() is expected
+
+
+def test_cuda_usable_false_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert runtime.cuda_usable() is False
+
+
+def test_unsupported_gpu_is_reported_once(monkeypatch, caplog):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (3, 5))
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_75"])
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "Old test GPU")
+    monkeypatch.setattr(runtime, "_warned_unsupported_gpus", set())
+    runtime.cuda_usable()
+    runtime.cuda_usable()
+    assert caplog.text.count("not supported by this torch build") == 1
 
 
 def _write_validation(models_dir, **report):
@@ -76,6 +123,14 @@ def test_fp16_allowed_after_passed_validation(tmp_path):
     assert decision.name == "fp16" and decision.torch_dtype == torch.float16
 
 
+def test_fp16_validated_on_another_device_is_refused(tmp_path):
+    _write_validation(tmp_path, passed=True, checksums={"probe.pth": "abc"}, n_images=8, device="mps")
+    sums = {"probe.pth": "abc"}
+    assert runtime.resolve_dtype("fp16", "probe", sums, tmp_path, device="mps").name == "fp16"
+    refused = runtime.resolve_dtype("fp16", "probe", sums, tmp_path, device="cuda")
+    assert refused.name == "fp32" and "validated on mps, not on cuda" in refused.reason
+
+
 def test_memory_probe_cpu_reports_growth():
     with runtime.MemoryProbe("cpu") as probe:
         block = bytearray(300 * 1024 * 1024)
@@ -94,6 +149,16 @@ def test_memory_probe_mps_sees_allocation():
         del x
     assert probe.source == "mps_driver"
     assert probe.peak_mb >= 200
+
+
+@pytest.mark.skipif(not runtime.cuda_usable(), reason="no supported CUDA GPU")
+def test_memory_probe_cuda_sees_allocation():
+    with runtime.MemoryProbe("cuda") as probe:
+        x = torch.ones(64 * 1024 * 1024, device="cuda")  # 256 MB
+        runtime.sync("cuda")
+        del x
+    assert probe.source == "cuda_reserved"
+    assert probe.peak_mb >= 250
 
 
 def test_no_network_fixture_blocks_outbound(no_network):

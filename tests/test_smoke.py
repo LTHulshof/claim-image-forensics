@@ -28,7 +28,7 @@ def test_fp16_validation_report_enables_fp16(tmp_path, key, factory):
     assert report["passed"], report
     assert report["n_images"] == 8 and len(report["per_image"]) == 8
     smoke.write_validation({key: report}, tmp_path)
-    decision = runtime.resolve_dtype("fp16", key, detector.checksums, tmp_path)
+    decision = runtime.resolve_dtype("fp16", key, detector.checksums, tmp_path, detector.device)
     assert decision.name == "fp16"
 
 

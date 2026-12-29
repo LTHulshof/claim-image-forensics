@@ -25,7 +25,7 @@ Method preserved, at `evaluate_dino.py` defaults:
 
 | Change | Reason |
 |--------|--------|
-| Device `cuda` → MPS/CPU (`forensics/runtime.py`) | Apple Silicon. |
+| Device `cuda` → MPS, CUDA or CPU (`forensics/runtime.py`) | Apple Silicon; CUDA on Linux / WSL with a supported NVIDIA GPU (see the CUDA note under compatibility issues). |
 | Patches go through the model in chunks of `probe_patch_batch_size` (default 8), not per DataLoader batch of images | Memory control on large photos; the averaging is unchanged (unit-tested for several batch sizes). |
 | `pad_image(mode='repeat')` re-implemented instead of imported | `inference/util.py` imports `matplotlib` at module level (not a dependency here) and `scipy.ndimage.filters` (deprecated, removed in SciPy 2.0). The parity test runs the upstream functions with a stub `matplotlib` module. |
 | Backbone loaded from `models/dinov2-with-registers-large` (HF revision `e4c89a4`) | Offline; upstream passes a hub ID. |
@@ -104,7 +104,7 @@ Method preserved:
 
 | Change | Reason |
 |--------|--------|
-| Device `cuda:0` → MPS/CPU; `model.half()` → FP32 by default | Apple Silicon. FP16 is enabled only after validation on ≥ 8 images. |
+| Device `cuda:0` → MPS, CUDA or CPU; `model.half()` → FP32 by default | Apple Silicon; CUDA on Linux / WSL. FP16 is enabled only after validation on ≥ 8 images, on the same device. |
 | `timm.create_model(..., pretrained=True)` → `pretrained=False` | Upstream downloads timm weights at runtime. The checkpoint is then loaded with the strict per-module `load_state_dict` of `Wrapper5crops`, which overwrites every parameter, so the result is identical without network access. |
 | Windows go through the model in chunks of `dinolizer_window_batch_size` (default 4) instead of 50 | Memory control; the result is unchanged (unit-tested). |
 | The continuous class-2 probability is kept as the heatmap, and resized back to the original resolution | Upstream writes only the binary mask, at processing resolution. The parity test compares binary masks at processing resolution (`predict_processed`). |
@@ -134,6 +134,7 @@ Verified after the change:
 - **`einops` dependency:** `networks/LORA.py` imports `einops` (upstream `environment.yml` pins 0.8.1). We pin `einops==0.8.2` (MIT), approved for this purpose. With it, the upstream model classes import unchanged on Python 3.11.
 - **Deprecated transform:** `utils/normalization.py` uses `torchvision.transforms.v2.ToTensor`, which is deprecated but still present in torchvision 0.29.2. A unit test checks our default transform against it.
 - **Python and CUDA versions:** upstream DinoLizer targets Python 3.9 and CUDA 11.8 (conda). Its model code imports fine on Python 3.11 with timm 1.0.32 (`vit_base_patch14_reg4_dinov2` and `PatchEmbed` are present).
+- **CUDA builds of PyTorch (Linux / WSL):** the PyPI wheel of the pinned `torch==2.15.0` is built for CUDA 13, which has no kernels for GPUs below compute capability 7.5 (Maxwell, Pascal, Volta). Such a GPU is reported as available, but every kernel fails. `requirements-linux-cuda.txt` therefore pins `torch==2.14.1+cu126` and `torchvision==0.29.1+cu126` from the PyTorch CUDA 12.6 index (kernels down to sm_50); all other pins equal `requirements.txt` (unit-tested). This is a deviation from the approved package set for Linux only. `runtime.cuda_usable()` compares the GPU with the build's architecture list and falls back to CPU with a warning when they do not match. Checked on 2026-12-28 on a GeForce GTX 1050 (2 GB, compute capability 6.1) under WSL2: the unit tests pass, and random-weight forward passes of both backbones fit (PROBE alone peaks at 1.2–1.4 GB; both models loaded together fill the 2 GB). The parity tests pass on CUDA as well (see *Measured differences on CUDA* below).
 - **PROBE dependencies:** PROBE's `inference/util.py` imports `matplotlib` and deprecated `scipy.ndimage.filters` (see above). `torch.cuda.amp.autocast` is imported but not used in inference.
 
 - **Update check on import:** `albumentations` (imported by DinoLizer's `networks/layers.py` and `wrapper5crops.py`) checks PyPI for a newer version when it is imported. The test socket guard caught this. `NO_ALBUMENTATIONS_UPDATE=1` is set in `runtime.go_offline()` and `run.sh`.
@@ -143,7 +144,7 @@ Verified after the change:
 ## Measured differences (2026-12-16, MacBook Air M5)
 
 These were measured with `pytest -m weights` and `forensics.smoke --validate-fp16`. Images:
-- PROBE: 4 CC-licensed damaged-car photos from Wikimedia Commons, scaled to at most 1024 px, plus the 16 AI-edited examples from DinoLizer's `image_examples/`.
+- PROBE: 4 CC-licensed damaged-car photos from Wikimedia Commons, scaled to at most 1024 px (since 2026-12-29 the test makes these copies itself: `scripts/fetch_validation_images.py` keeps the originals, up to 4825 × 2960, and upstream's per-batch forward pass over all tiles of those needs about 10 GB on CPU), plus the 16 AI-edited examples from DinoLizer's `image_examples/`.
 - DinoLizer: the 16 examples. FP16 used the 16 examples for both models.
 
 The upstream reference runs the unmodified upstream code in FP32 on CPU. All runs used identical images, weights, preprocessing, window size (504) and stride (128).
@@ -157,6 +158,19 @@ The upstream reference runs the unmodified upstream code in FP32 on CPU. All run
 | DinoLizer | adapter vs upstream `test.py`: continuous class-2 heatmap | 16 | worst per-image mean \|Δ\| 5.0 × 10⁻⁷, max pixel \|Δ\| 1.1 × 10⁻⁵ |
 | DinoLizer | MPS vs CPU (FP32) | 16 | masks identical (IoU 1.0); heatmap worst mean \|Δ\| 5.6 × 10⁻⁷, max pixel \|Δ\| 1.5 × 10⁻⁵ |
 | DinoLizer | FP16 vs FP32 (MPS) | 16 | worst heatmap mean \|Δ\| 5.6 × 10⁻⁴ (≤ 0.02), min mask IoU 0.997 (≥ 0.98): **passed** |
+
+## Measured differences on CUDA (2026-12-29, GeForce GTX 1050 under WSL2)
+
+`pytest -m weights` with torch 2.14.1+cu126, the same images and the same criteria as above. The upstream references run with the GPU hidden (`CUDA_VISIBLE_DEVICES=""`), because upstream `evaluate_dino.py` and `test.py` pick CUDA whenever it is available. The upstream PROBE reference runs with a DataLoader batch size of 1 instead of 8; each image's score is the mean of its own tiles, so this does not change the result.
+
+| Model | Comparison | n | Result |
+|-------|-----------|---|--------|
+| PROBE | adapter vs upstream `evaluate_dino.py` functions (CPU, FP32) | 20 | max \|Δscore\| 4.2 × 10⁻⁸, mean 5.7 × 10⁻⁹ |
+| PROBE | CUDA vs CPU (FP32) | 20 | max \|Δscore\| 1.4 × 10⁻⁵, mean 1.6 × 10⁻⁶ (criterion ≤ 0.01) |
+| DinoLizer | adapter vs upstream `test.py`: binary mask and heatmap (CPU, FP32) | 16 | masks identical (IoU 1.0); heatmap worst mean \|Δ\| 2.8 × 10⁻⁸, max pixel \|Δ\| 1.2 × 10⁻⁶ |
+| DinoLizer | CUDA vs CPU (FP32) | 16 | masks identical (IoU 1.0); heatmap worst mean \|Δ\| 4.7 × 10⁻⁷, max pixel \|Δ\| 1.0 × 10⁻⁵ |
+
+FP16 was not validated on CUDA: GTX 10-series cards compute FP16 very slowly, so FP32 stays the setting there.
 
 The differences between our adapter and upstream are at float32 rounding level. FP32 stays the default. FP16 may now be selected for these exact checkpoints (`models/fp16_validation.json`).
 

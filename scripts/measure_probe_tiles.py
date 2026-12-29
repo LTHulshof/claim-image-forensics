@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--masks", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--unmasked", action="store_true", help="also measure images without a mask")
-    parser.add_argument("--device", choices=["cpu", "mps"], default="cpu")
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
     parser.add_argument("--make-blind-strips", type=Path, metavar="OUT_DIR")
     parser.add_argument("--ai-source", type=Path)
     parser.add_argument("--ai-mask", type=Path)
